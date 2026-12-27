@@ -224,6 +224,11 @@ fun AdminDashboardScreen(
                 )
                 if (showFinance) {
                     AssistChip(
+                        onClick = { onNavigate(AdminRoute.INVENTORY) },
+                        label = { Text(tr(lang, "পণ্য ও স্টক", "Products & Stock")) },
+                        leadingIcon = { Icon(Icons.Outlined.PropaneTank, null, Modifier.size(18.dp)) },
+                    )
+                    AssistChip(
                         onClick = { onNavigate(AdminRoute.PURCHASES) },
                         label = { Text(tr(lang, "ক্রয় এন্ট্রি", "Purchase")) },
                         leadingIcon = { Icon(Icons.Outlined.AddShoppingCart, null, Modifier.size(18.dp)) },

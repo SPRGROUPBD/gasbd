@@ -90,10 +90,6 @@ fun AuthScreen(
     var regPhone by remember { mutableStateOf("") }
     var regAddress by remember { mutableStateOf("") }
     var regPin by remember { mutableStateOf("") }
-    var showOtpDialog by remember { mutableStateOf(false) }
-    var generatedOtp by remember { mutableStateOf("") }
-    var otpInput by remember { mutableStateOf("") }
-    var otpError by remember { mutableStateOf<String?>(null) }
 
     var showResetDialog by remember { mutableStateOf(false) }
 
@@ -330,20 +326,11 @@ fun AuthScreen(
                             Text(authError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                         }
                         Button(
-                            onClick = {
-                                if (regName.isBlank() || regPhone.length < 10 || regPin.length < 4) {
-                                    onRegisterCustomer(regName, regPhone, regPin, regAddress)
-                                } else {
-                                    generatedOtp = (100000..999999).random().toString()
-                                    otpInput = ""
-                                    otpError = null
-                                    showOtpDialog = true
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth().height(50.dp).testTag("reg_verify_otp_button"),
+                            onClick = { onRegisterCustomer(regName, regPhone, regPin, regAddress) },
+                            modifier = Modifier.fillMaxWidth().height(50.dp).testTag("reg_submit_button"),
                             shape = RoundedCornerShape(14.dp),
                         ) {
-                            Text(tr(lang, "OTP যাচাই ও নিবন্ধন", "Verify OTP & Register"), fontWeight = FontWeight.Bold)
+                            Text(tr(lang, "অ্যাকাউন্ট তৈরি করুন", "Create Account"), fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -376,50 +363,6 @@ fun AuthScreen(
                 )
             }
         }
-    }
-
-    if (showOtpDialog) {
-        AlertDialog(
-            onDismissRequest = { showOtpDialog = false },
-            title = { Text(tr(lang, "মোবাইল OTP যাচাই", "Mobile OTP Verification")) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        tr(
-                            lang,
-                            "$regPhone নম্বরের জন্য লোকাল যাচাই কোড: $generatedOtp",
-                            "Local verification code for $regPhone: $generatedOtp",
-                        ),
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    OutlinedTextField(
-                        value = otpInput,
-                        onValueChange = { otpInput = it; otpError = null },
-                        label = { Text("6-digit OTP") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                    )
-                    otpError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    if (otpInput.trim() == generatedOtp) {
-                        showOtpDialog = false
-                        onRegisterCustomer(regName, regPhone, regPin, regAddress)
-                    } else {
-                        otpError = tr(lang, "ভুল OTP কোড", "Invalid OTP code")
-                    }
-                }) {
-                    Text(tr(lang, "যাচাই করুন", "Verify"))
-                }
-            },
-            dismissButton = {
-                OutlinedButton(onClick = { showOtpDialog = false }) { Text(tr(lang, "বাতিল", "Cancel")) }
-            },
-        )
     }
 
     if (showResetDialog) {

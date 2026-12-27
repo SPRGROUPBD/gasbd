@@ -94,6 +94,11 @@ class MainActivity : ComponentActivity() {
             GasManagerRoot(vm)
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        (application as GasManagerApp).repository.rtdb.refreshOnline()
+    }
 }
 
 @Composable
@@ -241,8 +246,8 @@ private fun GasManagerRoot(vm: MainViewModel) {
                                 onSaveAddress = vm::saveAddress,
                                 onDeleteAddress = vm::deleteAddress,
                                 onRequireLogin = { vm.openAuthModal(returnToCart = true) },
-                                onPlaceOrder = { rName, phone, dist, area, addr, instr, delOpt ->
-                                    vm.placeOrder(rName, phone, dist, area, addr, instr, delOpt) {
+                                onPlaceOrder = { rName, phone, dist, area, addr, instr, delOpt, distKm ->
+                                    vm.placeOrder(rName, phone, dist, area, addr, instr, delOpt, distKm) {
                                         custTab = 2
                                     }
                                 },
@@ -414,6 +419,7 @@ private fun GasManagerRoot(vm: MainViewModel) {
                                             }
                                         },
                                         onViewInvoice = { previewInvoice = it },
+                                        onOpenProducts = { adminRoute = AdminRoute.INVENTORY },
                                     )
                                     AdminRoute.INVENTORY -> AdminInventoryScreen(
                                         products = products,
@@ -422,6 +428,7 @@ private fun GasManagerRoot(vm: MainViewModel) {
                                         canEdit = vm.canManageInventory(user),
                                         onOpenBrands = { adminRoute = AdminRoute.BRANDS },
                                         onSaveProduct = { p -> vm.runAction("পণ্য সংরক্ষিত হয়েছে") { vm.repo.saveProduct(it, p) } },
+                                        onDeleteProduct = { p -> vm.runAction("পণ্য মুছে ফেলা হয়েছে") { vm.repo.deleteProduct(it, p) } },
                                         onAdjustStock = { pid, bkt, delta, type, note ->
                                             vm.runAction("স্টক আপডেট হয়েছে") { vm.repo.adjustStock(it, pid, bkt, delta, type, note) }
                                         },
@@ -451,6 +458,8 @@ private fun GasManagerRoot(vm: MainViewModel) {
                                                 vm.repo.recordPurchase(it, sid, pid, fq, eq, rate, trc, oth, paid, inv)
                                             }
                                         },
+                                        onOpenSuppliers = { adminRoute = AdminRoute.SUPPLIERS },
+                                        onOpenProducts = { adminRoute = AdminRoute.INVENTORY },
                                     )
                                     AdminRoute.CUSTOMERS -> AdminCustomersScreen(
                                         customers = customers,

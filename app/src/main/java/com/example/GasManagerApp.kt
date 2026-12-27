@@ -10,4 +10,10 @@ class GasManagerApp : Application() {
     val repository: GasRepository by lazy {
         GasRepository(database, getSharedPreferences("gas_manager_prefs", Context.MODE_PRIVATE))
     }
+
+    override fun onCreate() {
+        super.onCreate()
+        // Immediately begin background auto-sync from Firebase RTDB ("Gas Manager BD")
+        repository.rtdb.refreshOnline()
+    }
 }

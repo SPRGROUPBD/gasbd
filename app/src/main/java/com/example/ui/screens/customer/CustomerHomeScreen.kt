@@ -170,8 +170,8 @@ fun CustomerHomeScreen(
                     Text(
                         tr(
                             lang,
-                            "হোম ডেলিভারি: ২ কিমি ${formatBdt(settings.deliveryCharge2Km)} • ৩ কিমি ${formatBdt(settings.deliveryCharge3Km)} • স্টোর পিকআপ ৳0\nএক্সচেঞ্জে একই ব্র্যান্ডের খালি সিলিন্ডার লাগবে।",
-                            "Home Delivery: 2 KM ${formatBdt(settings.deliveryCharge2Km)} • 3 KM ${formatBdt(settings.deliveryCharge3Km)} • Store Pickup ৳0\nExchange requires exact same-brand empty cylinder.",
+                            "হোম ডেলিভারি: ২ কিমি ${formatBdt(settings.deliveryCharge2Km)} • ৩ কিমি ${formatBdt(settings.deliveryCharge3Km)} • স্টোর পিকআপ ৳0\nএক্সচেঞ্জে একই ব্র্যান্ডের খালি সিলিন্ডার ফেরত লাগবে। সিলিন্ডার বাবদ কোনো টাকা ফেরতযোগ্য নয়।",
+                            "Home Delivery: 2 KM ${formatBdt(settings.deliveryCharge2Km)} • 3 KM ${formatBdt(settings.deliveryCharge3Km)} • Store Pickup ৳0\nExchange requires same-brand empty cylinder. No money is refunded for cylinders.",
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.SemiBold,
@@ -224,7 +224,18 @@ fun CustomerHomeScreen(
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Text("${p.brandName} LPG", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                                 Text("${p.weightKg} KG", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text(formatBdt(p.sellingPrice), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = BrandTeal)
+                                Text(
+                                    "${tr(lang, "এক্সচেঞ্জ", "Exchange")}: ${formatBdt(p.sellingPrice)}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = BrandTeal,
+                                )
+                                Text(
+                                    "${tr(lang, "নতুন সিলিন্ডার", "New Cylinder")}: ${formatBdt(p.effectiveNewCylinderPrice)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
                                 StatusPill(
                                     tr(lang, "স্টকে আছে: ${p.availableOnlineStock}", "In Stock: ${p.availableOnlineStock}"),
                                     if (p.availableOnlineStock <= p.lowStockAlert) StatusWarning else StatusSuccess,
@@ -239,8 +250,8 @@ fun CustomerHomeScreen(
                             Text(
                                 text = tr(
                                     lang,
-                                    "এক্সচেঞ্জে ${p.brandName} ${p.weightKg}KG খালি সিলিন্ডার লাগবে",
-                                    "Exchange requires ${p.brandName} ${p.weightKg}KG empty cylinder",
+                                    "এক্সচেঞ্জে ${p.brandName} ${p.weightKg}KG খালি সিলিন্ডার ফেরত লাগবে • কোনো টাকা ফেরতযোগ্য নয়",
+                                    "Exchange requires ${p.brandName} ${p.weightKg}KG empty cylinder • Non-refundable",
                                 ),
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Medium,
@@ -263,7 +274,7 @@ fun CustomerHomeScreen(
                                 modifier = Modifier.weight(1f).testTag("order_new_${p.id}"),
                                 shape = RoundedCornerShape(12.dp),
                             ) {
-                                Text(tr(lang, "নতুন (+ডিপোজিট)", "New (+Dep)"), maxLines = 1)
+                                Text(tr(lang, "নতুন সিলিন্ডার", "New Cylinder"), maxLines = 1)
                             }
                         }
                     }

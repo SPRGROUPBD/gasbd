@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.Badge
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.LocalShipping
+import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Payments
 import androidx.compose.material.icons.outlined.People
@@ -62,6 +63,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,12 +73,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.core.LocalAppLanguage
+import com.example.core.LocationHelper
 import com.example.core.PairedPrinter
 import com.example.core.ThermalPrinterHelper
 import com.example.core.formatBdt
 import com.example.core.formatDateTime
 import com.example.core.roleLabel
+import com.example.core.toSafeDouble
+import com.example.core.toSafeInt
 import com.example.core.tr
+import kotlinx.coroutines.launch
 import com.example.data.AppNotificationEntity
 import com.example.data.AppUserEntity
 import com.example.data.AuditLogEntity
@@ -230,6 +236,7 @@ fun AdminExpensesScreen(
         var cat by remember { mutableStateOf(categories.first()) }
         var amount by remember { mutableStateOf("") }
         var desc by remember { mutableStateOf("") }
+        var errorMsg by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { showAdd = false },
             title = { Text(tr(lang, "খরচ যোগ করুন", "Record Expense")) },
@@ -238,14 +245,20 @@ fun AdminExpensesScreen(
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         categories.forEach { c -> FilterChip(selected = cat == c, onClick = { cat = c }, label = { Text(c) }) }
                     }
-                    OutlinedTextField(amount, { amount = it }, label = { Text(tr(lang, "পরিমাণ ৳", "Amount ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                    OutlinedTextField(amount, { amount = it; errorMsg = null }, label = { Text(tr(lang, "পরিমাণ ৳", "Amount ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true, isError = errorMsg != null)
                     OutlinedTextField(desc, { desc = it }, label = { Text(tr(lang, "বিবরণ", "Description")) })
+                    errorMsg?.let { Text(it, color = StatusError, style = MaterialTheme.typography.labelSmall) }
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    val amt = amount.toDoubleOrNull() ?: 0.0
-                    if (amt > 0) { onAddExpense(cat, amt, desc, "CASH"); showAdd = false }
+                    val amt = amount.toSafeDouble() ?: 0.0
+                    if (amt <= 0.0) {
+                        errorMsg = tr(lang, "০ এর বেশি পরিমাণ লিখুন", "Enter an amount greater than 0")
+                        return@Button
+                    }
+                    onAddExpense(cat, amt, desc, "CASH")
+                    showAdd = false
                 }) { Text(tr(lang, "সংরক্ষণ", "Save")) }
             },
             dismissButton = { TextButton(onClick = { showAdd = false }) { Text(tr(lang, "বাতিল", "Cancel")) } },
@@ -265,28 +278,37 @@ fun AdminDuesScreen(
     var target by remember { mutableStateOf<Triple<String, String, String>?>(null) } // type, id, name
 
     Scaffold(topBar = { SubScreenHeader(tr(lang, "বাকি ব্যবস্থাপনা", "Due Management"), onBack) }) { pad ->
+        val custDues = customers.filter { it.currentDue > 0 }
+        val supDues = suppliers.filter { it.currentDue > 0 }
         LazyColumn(Modifier.fillMaxSize().padding(pad), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            item { Text(tr(lang, "গ্রাহকের বাকি", "Customer Dues"), fontWeight = FontWeight.Bold) }
-            items(customers.filter { it.currentDue > 0 }, key = { "c_${it.id}" }) { c ->
-                Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                    Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(c.name, fontWeight = FontWeight.Bold)
-                            Text("${tr(lang, "বাকি", "Due")}: ${formatBdt(c.currentDue)}", color = StatusError, fontWeight = FontWeight.SemiBold)
+            if (custDues.isEmpty() && supDues.isEmpty() && dueHistory.isEmpty()) {
+                item { EmptyStateView(tr(lang, "কোনো বাকি নেই", "No pending dues"), tr(lang, "বাকি বিক্রি বা ক্রয় হলে এখানে দেখাবে", "Credit sales and purchase dues appear here")) }
+            }
+            if (custDues.isNotEmpty()) {
+                item { Text(tr(lang, "গ্রাহকের বাকি", "Customer Dues"), fontWeight = FontWeight.Bold) }
+                items(custDues, key = { "c_${it.id}" }) { c ->
+                    Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(c.name, fontWeight = FontWeight.Bold)
+                                Text("${tr(lang, "বাকি", "Due")}: ${formatBdt(c.currentDue)}", color = StatusError, fontWeight = FontWeight.SemiBold)
+                            }
+                            Button(onClick = { target = Triple("CUSTOMER", c.id, c.name) }) { Text(tr(lang, "আদায়", "Collect")) }
                         }
-                        Button(onClick = { target = Triple("CUSTOMER", c.id, c.name) }) { Text(tr(lang, "আদায়", "Collect")) }
                     }
                 }
             }
-            item { Text(tr(lang, "সাপ্লায়ারের বাকি", "Supplier Dues"), fontWeight = FontWeight.Bold) }
-            items(suppliers.filter { it.currentDue > 0 }, key = { "s_${it.id}" }) { s ->
-                Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                    Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(s.name, fontWeight = FontWeight.Bold)
-                            Text("${tr(lang, "বাকি", "Due")}: ${formatBdt(s.currentDue)}", color = StatusWarning, fontWeight = FontWeight.SemiBold)
+            if (supDues.isNotEmpty()) {
+                item { Text(tr(lang, "সাপ্লায়ারের বাকি", "Supplier Dues"), fontWeight = FontWeight.Bold) }
+                items(supDues, key = { "s_${it.id}" }) { s ->
+                    Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(s.name, fontWeight = FontWeight.Bold)
+                                Text("${tr(lang, "বাকি", "Due")}: ${formatBdt(s.currentDue)}", color = StatusWarning, fontWeight = FontWeight.SemiBold)
+                            }
+                            Button(onClick = { target = Triple("SUPPLIER", s.id, s.name) }) { Text(tr(lang, "পরিশোধ", "Pay")) }
                         }
-                        Button(onClick = { target = Triple("SUPPLIER", s.id, s.name) }) { Text(tr(lang, "পরিশোধ", "Pay")) }
                     }
                 }
             }
@@ -302,19 +324,26 @@ fun AdminDuesScreen(
     target?.let { (type, id, name) ->
         var amt by remember { mutableStateOf("") }
         var note by remember { mutableStateOf("") }
+        var errorMsg by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { target = null },
             title = { Text("$name (${type})") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(amt, { amt = it }, label = { Text(tr(lang, "পরিমাণ ৳", "Amount ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                    OutlinedTextField(amt, { amt = it; errorMsg = null }, label = { Text(tr(lang, "পরিমাণ ৳", "Amount ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true, isError = errorMsg != null)
                     OutlinedTextField(note, { note = it }, label = { Text(tr(lang, "নোট", "Note")) }, singleLine = true)
+                    errorMsg?.let { Text(it, color = StatusError, style = MaterialTheme.typography.labelSmall) }
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    val v = amt.toDoubleOrNull() ?: 0.0
-                    if (v > 0) { onCollect(type, id, v, note); target = null }
+                    val v = amt.toSafeDouble() ?: 0.0
+                    if (v <= 0.0) {
+                        errorMsg = tr(lang, "০ এর বেশি পরিমাণ লিখুন", "Enter an amount greater than 0")
+                        return@Button
+                    }
+                    onCollect(type, id, v, note)
+                    target = null
                 }) { Text(tr(lang, "নিশ্চিত", "Save")) }
             },
             dismissButton = { TextButton(onClick = { target = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
@@ -337,11 +366,18 @@ fun AdminDepositsScreen(
         LazyColumn(Modifier.fillMaxSize().padding(pad), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item {
                 Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)) {
-                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                        Text(tr(lang, "মোট ডিপোজিট দায় (আয়ের বাইরে)", "Total Deposit Liability (Non-Revenue)"), style = MaterialTheme.typography.labelMedium)
+                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(tr(lang, "মোট ডিপোজিট দায় (পুরনো রেকর্ড)", "Total Deposit Records (Legacy)"), style = MaterialTheme.typography.labelMedium)
                         Text(formatBdt(totalLiability), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            tr(lang, "নতুন নীতিমালা: সিলিন্ডার বাবদ কোনো টাকা ফেরতযোগ্য নয়। নতুন ও এক্সচেঞ্জ বিক্রয় সরাসরি নির্ধারিত মূল্যে হয়।", "Policy: No money is refunded for cylinders. New & Exchange orders use direct selling prices."),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
                     }
                 }
+            }
+            if (customers.isEmpty()) {
+                item { EmptyStateView(tr(lang, "কোনো গ্রাহক নেই", "No customers yet"), tr(lang, "গ্রাহক যোগ করলে ডিপোজিট সমন্বয় করা যাবে", "Add customers to track cylinder deposit liabilities")) }
             }
             items(customers, key = { it.id }) { c ->
                 Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -365,23 +401,30 @@ fun AdminDepositsScreen(
         var amt by remember { mutableStateOf("") }
         var qty by remember { mutableStateOf("1") }
         var note by remember { mutableStateOf("") }
+        var errorMsg by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { target = null },
             title = { Text(c.name) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("RECEIVED", "REFUNDED", "ADJUSTMENT").forEach { t -> FilterChip(selected = type == t, onClick = { type = t }, label = { Text(t) }) }
+                        listOf("RECEIVED", "ADJUSTMENT").forEach { t -> FilterChip(selected = type == t, onClick = { type = t }, label = { Text(t) }) }
                     }
-                    OutlinedTextField(amt, { amt = it }, label = { Text(tr(lang, "পরিমাণ ৳", "Amount ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                    OutlinedTextField(amt, { amt = it; errorMsg = null }, label = { Text(tr(lang, "পরিমাণ ৳", "Amount ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true, isError = errorMsg != null)
                     OutlinedTextField(qty, { qty = it }, label = { Text(tr(lang, "সিলিন্ডার সংখ্যা", "Cylinders")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
                     OutlinedTextField(note, { note = it }, label = { Text(tr(lang, "নোট", "Note")) }, singleLine = true)
+                    errorMsg?.let { Text(it, color = StatusError, style = MaterialTheme.typography.labelSmall) }
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    val v = amt.toDoubleOrNull() ?: 0.0
-                    if (v > 0) { onAdjust(c.id, type, v, qty.toIntOrNull() ?: 0, note); target = null }
+                    val v = amt.toSafeDouble() ?: 0.0
+                    if (v <= 0.0) {
+                        errorMsg = tr(lang, "০ এর বেশি পরিমাণ লিখুন", "Enter an amount greater than 0")
+                        return@Button
+                    }
+                    onAdjust(c.id, type, v, qty.toSafeInt() ?: 0, note)
+                    target = null
                 }) { Text(tr(lang, "সংরক্ষণ", "Save")) }
             },
             dismissButton = { TextButton(onClick = { target = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
@@ -471,8 +514,12 @@ fun AdminStaffScreen(
         topBar = { SubScreenHeader(tr(lang, "কর্মচারী ও অনুমতি", "Staff & Permissions"), onBack) },
         floatingActionButton = { FloatingActionButton(onClick = { showAdd = true }) { Icon(Icons.Outlined.Add, "Add Staff") } },
     ) { pad ->
+        val staffList = users.filter { it.role != UserRoles.CUSTOMER }
         LazyColumn(Modifier.fillMaxSize().padding(pad), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(users.filter { it.role != UserRoles.CUSTOMER }, key = { it.id }) { u ->
+            if (staffList.size <= 1) {
+                item { EmptyStateView(tr(lang, "কোনো কর্মচারী নেই", "No staff added yet"), tr(lang, "+ বাটনে ট্যাপ করে ম্যানেজার, সেলসম্যান বা ডেলিভারি ম্যান যোগ করুন", "Tap + to create Manager, Salesman, or Delivery accounts")) }
+            }
+            items(staffList, key = { it.id }) { u ->
                 Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                     Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
@@ -492,8 +539,9 @@ fun AdminStaffScreen(
         var name by remember { mutableStateOf("") }
         var phone by remember { mutableStateOf("") }
         var email by remember { mutableStateOf("") }
-        var pin by remember { mutableStateOf("1234") }
+        var pin by remember { mutableStateOf("") }
         var role by remember { mutableStateOf(UserRoles.DELIVERY_MAN) }
+        var errorMsg by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { showAdd = false },
             title = { Text(tr(lang, "নতুন কর্মচারী", "Create Employee")) },
@@ -504,14 +552,26 @@ fun AdminStaffScreen(
                             FilterChip(selected = role == r, onClick = { role = r }, label = { Text(roleLabel(r, lang)) })
                         }
                     }
-                    OutlinedTextField(name, { name = it }, label = { Text(tr(lang, "নাম", "Name")) }, singleLine = true)
-                    OutlinedTextField(phone, { phone = it }, label = { Text(tr(lang, "লগইন আইডি / মোবাইল", "Login ID / Phone")) }, singleLine = true)
+                    OutlinedTextField(name, { name = it; errorMsg = null }, label = { Text(tr(lang, "নাম *", "Name *")) }, singleLine = true)
+                    OutlinedTextField(phone, { phone = it; errorMsg = null }, label = { Text(tr(lang, "লগইন আইডি / মোবাইল *", "Login ID / Phone *")) }, singleLine = true)
                     OutlinedTextField(email, { email = it }, label = { Text("Email (optional)") }, singleLine = true)
-                    OutlinedTextField(pin, { pin = it }, label = { Text("PIN") }, singleLine = true)
+                    OutlinedTextField(pin, { pin = it; errorMsg = null }, label = { Text(tr(lang, "পাসওয়ার্ড / PIN (কমপক্ষে ৪ অক্ষর) *", "Password / PIN (min 4 chars) *")) }, singleLine = true)
+                    errorMsg?.let { Text(it, color = StatusError, style = MaterialTheme.typography.labelSmall) }
                 }
             },
             confirmButton = {
-                Button(onClick = { onAddEmployee(name, phone, email, pin, role); showAdd = false }) { Text(tr(lang, "যোগ করুন", "Create")) }
+                Button(onClick = {
+                    if (name.isBlank() || phone.isBlank()) {
+                        errorMsg = tr(lang, "নাম এবং লগইন আইডি/মোবাইল দিন", "Name and Login ID/Phone are required")
+                        return@Button
+                    }
+                    if (pin.length < 4) {
+                        errorMsg = tr(lang, "কমপক্ষে ৪ অক্ষরের পাসওয়ার্ড/PIN দিন", "Password / PIN must be at least 4 characters")
+                        return@Button
+                    }
+                    onAddEmployee(name.trim(), phone.trim(), email.trim(), pin, role)
+                    showAdd = false
+                }) { Text(tr(lang, "যোগ করুন", "Create")) }
             },
             dismissButton = { TextButton(onClick = { showAdd = false }) { Text(tr(lang, "বাতিল", "Cancel")) } },
         )
@@ -632,14 +692,42 @@ fun AdminSettingsScreen(
     var address by remember(settings) { mutableStateOf(settings.address) }
     var phone by remember(settings) { mutableStateOf(settings.phone) }
     var serviceAreas by remember(settings) { mutableStateOf(settings.serviceAreasCsv) }
+    val scope = rememberCoroutineScope()
     var delivery2Km by remember(settings) { mutableStateOf(settings.deliveryCharge2Km.toString()) }
     var delivery3Km by remember(settings) { mutableStateOf(settings.deliveryCharge3Km.toString()) }
+    var storeLat by remember(settings) { mutableStateOf(if (settings.storeLat != 0.0) settings.storeLat.toString() else "") }
+    var storeLng by remember(settings) { mutableStateOf(if (settings.storeLng != 0.0) settings.storeLng.toString() else "") }
+    var locMessage by remember { mutableStateOf<String?>(null) }
+    var detectingLoc by remember { mutableStateOf(false) }
     var deposit by remember(settings) { mutableStateOf(settings.defaultDepositAmount.toString()) }
     var prefix by remember(settings) { mutableStateOf(settings.invoicePrefix) }
     var printerWidth by remember(settings) { mutableStateOf(settings.printerWidthMm) }
     var printerName by remember(settings) { mutableStateOf(settings.printerName) }
     var printerAddr by remember(settings) { mutableStateOf(settings.printerAddress) }
     var printers by remember { mutableStateOf<List<PairedPrinter>>(emptyList()) }
+
+    fun captureStoreGps() {
+        detectingLoc = true
+        locMessage = null
+        scope.launch {
+            LocationHelper.getCurrentCoordinates(context)
+                .onSuccess { (lat, lng) ->
+                    storeLat = lat.toString()
+                    storeLng = lng.toString()
+                    locMessage = tr(lang, "দোকানের লোকেশন শনাক্ত হয়েছে!", "Store GPS captured!")
+                }
+                .onFailure { locMessage = it.message ?: tr(lang, "লোকেশন পাওয়া যায়নি", "Failed to get GPS") }
+            detectingLoc = false
+        }
+    }
+
+    val locLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        if (result.values.any { it }) {
+            captureStoreGps()
+        } else {
+            locMessage = tr(lang, "লোকেশন পারমিশন দেওয়া হয়নি", "Location permission denied")
+        }
+    }
 
     val btLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) printers = ThermalPrinterHelper.listPairedPrinters(context)
@@ -664,7 +752,30 @@ fun AdminSettingsScreen(
                 style = MaterialTheme.typography.labelSmall,
                 color = BrandTeal,
             )
-            OutlinedTextField(deposit, { deposit = it }, label = { Text(tr(lang, "ডিপোজিট ৳", "Deposit ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
+            HorizontalDivider()
+            Text(tr(lang, "দোকানের GPS লোকেশন (দূরত্ব হিসাবের জন্য)", "Store GPS Location (for KM calculation)"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(storeLat, { storeLat = it }, label = { Text("Latitude") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true, modifier = Modifier.weight(1f))
+                OutlinedTextField(storeLng, { storeLng = it }, label = { Text("Longitude") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true, modifier = Modifier.weight(1f))
+            }
+            OutlinedButton(
+                enabled = !detectingLoc,
+                onClick = {
+                    if (LocationHelper.hasLocationPermission(context)) captureStoreGps()
+                    else locLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Outlined.MyLocation, null)
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (detectingLoc) tr(lang, "লোকেশন খোঁজা হচ্ছে...", "Detecting GPS...")
+                    else tr(lang, "বর্তমান লোকেশন স্টোর হিসেবে সেট করুন", "Use Current GPS as Store Location")
+                )
+            }
+            locMessage?.let {
+                Text(it, style = MaterialTheme.typography.labelSmall, color = BrandTeal)
+            }
             OutlinedTextField(prefix, { prefix = it }, label = { Text(tr(lang, "ইনভয়েস প্রিফিক্স", "Invoice Prefix")) }, modifier = Modifier.fillMaxWidth())
             HorizontalDivider()
             Text(tr(lang, "ব্লুটুথ থার্মাল প্রিন্টার", "Bluetooth Thermal Printer"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
@@ -700,10 +811,12 @@ fun AdminSettingsScreen(
                             phone = phone.trim(),
                             address = address.trim(),
                             serviceAreasCsv = serviceAreas.trim(),
-                            deliveryCharge = delivery2Km.toDoubleOrNull() ?: settings.deliveryCharge2Km,
-                            deliveryCharge2Km = delivery2Km.toDoubleOrNull() ?: settings.deliveryCharge2Km,
-                            deliveryCharge3Km = delivery3Km.toDoubleOrNull() ?: settings.deliveryCharge3Km,
-                            defaultDepositAmount = deposit.toDoubleOrNull() ?: settings.defaultDepositAmount,
+                            deliveryCharge = delivery2Km.toSafeDouble() ?: settings.deliveryCharge2Km,
+                            deliveryCharge2Km = delivery2Km.toSafeDouble() ?: settings.deliveryCharge2Km,
+                            deliveryCharge3Km = delivery3Km.toSafeDouble() ?: settings.deliveryCharge3Km,
+                            storeLat = storeLat.toSafeDouble() ?: 0.0,
+                            storeLng = storeLng.toSafeDouble() ?: 0.0,
+                            defaultDepositAmount = deposit.toSafeDouble() ?: settings.defaultDepositAmount,
                             invoicePrefix = prefix.trim().ifBlank { "GMB" },
                             printerWidthMm = printerWidth,
                             printerName = printerName,

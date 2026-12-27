@@ -28,6 +28,32 @@ fun formatBdt(amount: Double): String {
     return "৳${formatter.format(amount)}"
 }
 
+fun normalizeDigits(raw: String): String {
+    val sb = StringBuilder(raw.length)
+    for (ch in raw) {
+        sb.append(
+            when (ch) {
+                '০' -> '0'
+                '১' -> '1'
+                '২' -> '2'
+                '৩' -> '3'
+                '৪' -> '4'
+                '৫' -> '5'
+                '৬' -> '6'
+                '৭' -> '7'
+                '৮' -> '8'
+                '৯' -> '9'
+                else -> ch
+            }
+        )
+    }
+    return sb.toString().trim()
+}
+
+fun String.toSafeDouble(): Double? = normalizeDigits(this).replace(",", "").toDoubleOrNull()
+
+fun String.toSafeInt(): Int? = normalizeDigits(this).replace(",", "").toIntOrNull()
+
 fun formatDate(millis: Long): String =
     SimpleDateFormat("dd MMM yyyy", Locale.US).format(Date(millis))
 

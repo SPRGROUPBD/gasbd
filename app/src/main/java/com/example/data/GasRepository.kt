@@ -67,29 +67,25 @@ class GasRepository(
             settingsDao.upsert(it)
         }
 
-        // Always guarantee Owner login: id = "admin", password = "admin" (never shown or pre-filled in UI)
-        val adminUser = userDao.findByPhone("admin") ?: AppUserEntity(
-            id = "user_owner_1",
-            name = "Admin (Owner)",
-            phone = "admin",
-            email = "admin@gasmanager.bd",
-            passwordHash = PasswordHasher.hash("admin"),
-            role = UserRoles.OWNER,
-            permissionsCsv = "ALL",
-            address = currentSettings.address,
-        ).also { userDao.upsert(it) }
-
-        // Start real-time listeners (with keepSynced + remote delete sync) under "Gas Manager BD"
-        rtdb.startRealtimeListeners()
-
-        // One-time safe cleanup of known legacy demo IDs from Firebase RTDB (never touches user_owner_1 or custom data)
-        if (prefs != null && !prefs.getBoolean("demo_cleanup_v3", false)) {
-            rtdb.removeKnownDemoData()
-            prefs.edit().putBoolean("demo_cleanup_v3", true).apply()
+        // Local-only Owner fallback login (id="admin", password="admin").
+        // NEVER auto-pushed to Firebase RTDB on app open or login!
+        if (userDao.findByPhone("admin") == null) {
+            userDao.upsert(
+                AppUserEntity(
+                    id = "user_owner_1",
+                    name = "Admin (Owner)",
+                    phone = "admin",
+                    email = "admin@gasmanager.bd",
+                    passwordHash = PasswordHasher.hash("admin"),
+                    role = UserRoles.OWNER,
+                    permissionsCsv = "ALL",
+                    address = currentSettings.address,
+                )
+            )
         }
 
-        // Push defaults to Firebase RTDB ONLY if they do not exist remotely yet
-        rtdb.ensureDefaultsInCloud(currentSettings, adminUser)
+        // Read-only background real-time listeners (keepSynced + remote delete sync)
+        rtdb.refreshOnline()
     }
 
     // ---- Auth & Users ----
@@ -246,16 +242,25 @@ class GasRepository(
 
     suspend fun updateThemeAndLanguage(darkTheme: Boolean, languageCode: String) {
         val current = settingsDao.getSettings() ?: ShopSettingsEntity()
-        val updated = current.copy(darkTheme = darkTheme, languageCode = languageCode, updatedAt = System.currentTimeMillis())
+        val updated = current.copy(darkTheme = darkTheme, languageCode = languageCode)
+        // Store theme & language locally ONLY — never write default settings to Firebase RTDB
         settingsDao.upsert(updated)
-        rtdb.pushSettings(updated)
     }
 
     // ---- Brands ----
 
     suspend fun saveBrand(actor: AppUserEntity, brand: BrandEntity): Result<Unit> = runCatching {
-        require(brand.name.isNotBlank()) { "Brand name required" }
-        val finalBrand = if (brand.id.isBlank()) brand.copy(id = "br_${newId()}") else brand
+        val cleanName = brand.name.trim()
+        require(cleanName.isNotBlank()) { "Brand name required" }
+        val existing = brandDao.getAll().firstOrNull {
+            it.name.equals(cleanName, ignoreCase = true) && it.id != brand.id
+        }
+        require(existing == null) { "Brand '$cleanName' already exists" }
+        val finalBrand = if (brand.id.isBlank()) {
+            brand.copy(id = "br_${newId()}", name = cleanName)
+        } else {
+            brand.copy(name = cleanName)
+        }
         brandDao.upsert(finalBrand)
         val pushes = mutableListOf<() -> Unit>()
         recordAudit(actor, "SAVE_BRAND", "BRAND", finalBrand.id, finalBrand.name, pushes)
@@ -277,18 +282,89 @@ class GasRepository(
     // ---- Products ----
 
     suspend fun saveProduct(actor: AppUserEntity, product: ProductEntity): Result<Unit> = runCatching {
-        require(product.name.isNotBlank()) { "Product name required" }
-        require(product.purchasePrice >= 0 && product.sellingPrice > 0) { "Invalid prices" }
-        val finalProduct = if (product.id.isBlank()) {
-            product.copy(id = "prd_${newId()}", updatedAt = System.currentTimeMillis())
-        } else {
-            product.copy(updatedAt = System.currentTimeMillis())
-        }
-        productDao.upsert(finalProduct)
+        val cleanBrandName = product.brandName.trim()
+        require(cleanBrandName.isNotBlank()) { "Brand name is required" }
+        require(product.purchasePrice >= 0 && product.sellingPrice > 0) { "Exchange selling price must be greater than 0" }
+        require(product.newCylinderPrice >= 0) { "New cylinder price cannot be negative" }
+        require(product.filledStock >= 0 && product.emptyStock >= 0) { "Stock cannot be negative" }
+
         val pushes = mutableListOf<() -> Unit>()
+        var resolvedBrandId = product.brandId.trim()
+        var resolvedBrandName = cleanBrandName
+        if (resolvedBrandId.isBlank()) {
+            val matched = brandDao.getAll().firstOrNull { it.name.equals(cleanBrandName, ignoreCase = true) }
+            if (matched != null) {
+                resolvedBrandId = matched.id
+                resolvedBrandName = matched.name
+            } else {
+                val createdBrand = BrandEntity(id = "br_${newId()}", name = cleanBrandName)
+                brandDao.upsert(createdBrand)
+                pushes.add { rtdb.pushBrand(createdBrand) }
+                resolvedBrandId = createdBrand.id
+                resolvedBrandName = createdBrand.name
+            }
+        }
+
+        val cleanName = product.name.trim().ifBlank { "$resolvedBrandName LPG" }
+        val isNew = product.id.isBlank()
+        val finalProduct = product.copy(
+            id = if (isNew) "prd_${newId()}" else product.id,
+            brandId = resolvedBrandId,
+            brandName = resolvedBrandName,
+            name = cleanName,
+            updatedAt = System.currentTimeMillis(),
+        )
+        productDao.upsert(finalProduct)
+        pushes.add { rtdb.pushProduct(finalProduct) }
+        if (isNew && finalProduct.filledStock > 0) {
+            val mov = StockMovementEntity(
+                id = "mov_${newId()}",
+                productId = finalProduct.id,
+                productName = finalProduct.name,
+                brandName = finalProduct.brandName,
+                weightKg = finalProduct.weightKg,
+                movementType = "STOCK_IN",
+                bucket = "FILLED",
+                delta = finalProduct.filledStock,
+                balanceAfter = finalProduct.filledStock,
+                sourceType = "OPENING_STOCK",
+                sourceId = finalProduct.id,
+                note = "Initial stock on product creation",
+                createdBy = actor.name,
+            )
+            stockDao.insert(mov)
+            pushes.add { rtdb.pushStockMovement(mov) }
+        }
+        if (isNew && finalProduct.emptyStock > 0) {
+            val mov = StockMovementEntity(
+                id = "mov_${newId()}",
+                productId = finalProduct.id,
+                productName = finalProduct.name,
+                brandName = finalProduct.brandName,
+                weightKg = finalProduct.weightKg,
+                movementType = "STOCK_IN",
+                bucket = "EMPTY",
+                delta = finalProduct.emptyStock,
+                balanceAfter = finalProduct.emptyStock,
+                sourceType = "OPENING_STOCK",
+                sourceId = finalProduct.id,
+                note = "Initial empty cylinders",
+                createdBy = actor.name,
+            )
+            stockDao.insert(mov)
+            pushes.add { rtdb.pushStockMovement(mov) }
+        }
         recordAudit(actor, "SAVE_PRODUCT", "PRODUCT", finalProduct.id, "${finalProduct.brandName} ${finalProduct.weightKg}KG @ ${finalProduct.sellingPrice}", pushes)
         enqueueSync("PRODUCT", finalProduct.id, "UPSERT", "${finalProduct.brandName} ${finalProduct.weightKg}KG")
-        rtdb.pushProduct(finalProduct)
+        pushes.forEach { it() }
+    }
+
+    suspend fun deleteProduct(actor: AppUserEntity, product: ProductEntity): Result<Unit> = runCatching {
+        require(product.reservedStock == 0) { "Cannot delete product with reserved order stock (${product.reservedStock})" }
+        productDao.deleteById(product.id)
+        val pushes = mutableListOf<() -> Unit>()
+        recordAudit(actor, "DELETE_PRODUCT", "PRODUCT", product.id, "${product.brandName} ${product.weightKg}KG", pushes)
+        rtdb.deleteProduct(product.id)
         pushes.forEach { it() }
     }
 
@@ -541,9 +617,10 @@ class GasRepository(
             require(product.filledStock - product.reservedStock >= qty) {
                 "Insufficient available stock (Available: ${product.availableOnlineStock})"
             }
-            val safeEmpty = emptyReceived.coerceIn(0, qty)
-            val safeDeposit = if (saleType == "NEW_CYLINDER") depositAmount.coerceAtLeast(0.0) else 0.0
-            val total = ((qty * unitPrice) + safeDeposit + deliveryCharge - discount).coerceAtLeast(0.0)
+            val safeEmpty = if (saleType == "NEW_CYLINDER") 0 else emptyReceived.coerceIn(0, qty)
+            // No refundable deposit for cylinders — New Cylinder and Exchange use direct selling prices
+            val safeDeposit = 0.0
+            val total = ((qty * unitPrice) + deliveryCharge - discount).coerceAtLeast(0.0)
             val actualPaid = if (paymentMode == "CASH" && paidAmount <= 0.0) total else paidAmount.coerceIn(0.0, total)
             val due = (total - actualPaid).coerceAtLeast(0.0)
             val inv = "${settings.invoicePrefix}-S-${System.currentTimeMillis().toString().takeLast(6)}"
@@ -577,8 +654,9 @@ class GasRepository(
             pushes.add { rtdb.pushSale(sale) }
             createdSale = sale
 
-            // Stock updates: subtract filled, add ONLY physically received same-brand empty
-            val heldDelta = if (saleType == "NEW_CYLINDER") qty else (qty - safeEmpty).coerceAtLeast(0)
+            // Stock updates: subtract filled, add ONLY physically received same-brand empty.
+            // Outright new cylinder sales are non-refundable and do not count as held cylinders owed back.
+            val heldDelta = if (saleType == "NEW_CYLINDER") 0 else (qty - safeEmpty).coerceAtLeast(0)
             val updatedProduct = product.copy(
                 filledStock = product.filledStock - qty,
                 emptyStock = product.emptyStock + safeEmpty,
@@ -718,6 +796,7 @@ class GasRepository(
         instructions: String,
         clientRequestId: String,
         deliveryOption: String = DeliveryOptions.HOME_2KM,
+        distanceKm: Double = -1.0,
     ): Result<OnlineOrderEntity> = runCatching {
         val isStorePickup = deliveryOption == DeliveryOptions.STORE_PICKUP
         require(cart.isNotEmpty()) { "Cart is empty" }
@@ -781,6 +860,7 @@ class GasRepository(
                 isNewCylinderOrder = hasNewCylinder,
                 depositAmount = depositAmount,
                 deliveryOption = deliveryOption,
+                distanceKm = distanceKm,
                 deliveryCharge = deliveryCharge,
                 discount = 0.0,
                 subtotal = gasSubtotal,
@@ -804,11 +884,11 @@ class GasRepository(
                     productName = c.product.name,
                     weightKg = c.product.weightKg,
                     qty = c.qty,
-                    unitPrice = c.product.sellingPrice,
+                    unitPrice = c.unitPrice,
                     unitCost = c.product.purchasePrice,
                     lineTotal = c.lineTotal,
                     isNewCylinder = c.isNewCylinder,
-                    depositPerUnit = if (c.isNewCylinder) c.depositPerUnit else 0.0,
+                    depositPerUnit = 0.0,
                 )
             }
             orderDao.insertItems(items)
@@ -1106,7 +1186,8 @@ class GasRepository(
                 val exchangeForItem = if (item.isNewCylinder) 0 else item.qty
                 val receivedForItem = remainingEmptyToDistribute.coerceAtMost(exchangeForItem)
                 remainingEmptyToDistribute -= receivedForItem
-                val heldForItem = item.qty - receivedForItem
+                // Outright new cylinder orders are non-refundable sales; only missing exchange returns increase held count.
+                val heldForItem = if (item.isNewCylinder) 0 else (item.qty - receivedForItem).coerceAtLeast(0)
                 newCylHeldTotal += heldForItem
 
                 val nextFilled = (p.filledStock - item.qty).coerceAtLeast(0)
@@ -1179,10 +1260,10 @@ class GasRepository(
                         customerId = cust.id,
                         customerName = cust.name,
                         referenceId = order.orderNumber,
-                        movementType = if (missingEmpty > 0) "MISSING_EXCEPTION" else "NEW_HELD",
+                        movementType = "MISSING_EXCEPTION",
                         qtyChange = newCylHeldTotal,
                         balanceAfter = nextHeld,
-                        note = if (missingEmpty > 0) "Missing $missingEmpty same-brand empty cylinder(s) [${order.emptyReturnBreakdown}]" else "New cylinder deposit order",
+                        note = "Missing $missingEmpty same-brand empty cylinder(s) [${order.emptyReturnBreakdown}]",
                     )
                     financeDao.insertCylinderLedger(cl)
                     pushes.add { rtdb.pushCylinderLedger(cl) }
@@ -1425,8 +1506,8 @@ class GasRepository(
     // ---- Sync & Notifications ----
 
     suspend fun processPendingSyncQueue() {
-        rtdb.startRealtimeListeners()
-        rtdb.pushAllLocalSnapshot()
+        // Refresh real-time Firebase connection without auto-uploading local defaults
+        rtdb.refreshOnline()
         systemDao.markAllSynced()
     }
 

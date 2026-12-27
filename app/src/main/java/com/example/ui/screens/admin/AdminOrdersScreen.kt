@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import com.example.core.InvoiceData
 import com.example.core.InvoiceHelper
 import com.example.core.LocalAppLanguage
+import com.example.core.LocationHelper
 import com.example.core.formatBdt
 import com.example.core.formatDateTime
 import com.example.core.orderStatusLabel
@@ -149,7 +150,9 @@ fun AdminOrdersScreen(
                             }
                             Text("${order.customerName} • ${order.phone}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                             Text(
-                                "${DeliveryOptions.label(order.deliveryOption, lang.code == "bn")} (${if (order.deliveryCharge <= 0.0) "৳0" else formatBdt(order.deliveryCharge)})",
+                                "${DeliveryOptions.label(order.deliveryOption, lang.code == "bn")}" +
+                                    (if (order.distanceKm >= 0) " • ${LocationHelper.formatKm(order.distanceKm)}" else "") +
+                                    " (${if (order.deliveryCharge <= 0.0) "৳0" else formatBdt(order.deliveryCharge)})",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = BrandTeal,
                                 fontWeight = FontWeight.SemiBold,

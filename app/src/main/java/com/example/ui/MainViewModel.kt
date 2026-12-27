@@ -261,21 +261,21 @@ class MainViewModel(val repo: GasRepository) : ViewModel() {
     // ---- Cart (Customer Ordering + Auto Empty Cylinder Return) ----
 
     fun addToCart(product: ProductEntity, isNewCylinder: Boolean) {
-        val deposit = if (isNewCylinder) settings.value.defaultDepositAmount else 0.0
         _cart.update { current ->
             val idx = current.indexOfFirst { it.product.id == product.id && it.isNewCylinder == isNewCylinder }
             if (idx >= 0) {
                 val existing = current[idx]
                 val nextQty = (existing.qty + 1).coerceAtMost(product.availableOnlineStock.coerceAtLeast(1))
-                current.toMutableList().apply { set(idx, existing.copy(qty = nextQty, depositPerUnit = deposit)) }
+                current.toMutableList().apply { set(idx, existing.copy(qty = nextQty, depositPerUnit = 0.0)) }
             } else {
-                current + CartItem(product = product, qty = 1, isNewCylinder = isNewCylinder, depositPerUnit = deposit)
+                current + CartItem(product = product, qty = 1, isNewCylinder = isNewCylinder, depositPerUnit = 0.0)
             }
         }
+        val price = if (isNewCylinder) product.effectiveNewCylinderPrice else product.sellingPrice
         _toastMessage.value = if (isNewCylinder) {
-            "${product.brandName} ${product.weightKg}KG (নতুন) কার্টে যোগ হয়েছে"
+            "${product.brandName} ${product.weightKg}KG (নতুন • ৳${price.toInt()}) কার্টে যোগ হয়েছে"
         } else {
-            "${product.brandName} ${product.weightKg}KG (এক্সচেঞ্জ) কার্টে যোগ হয়েছে"
+            "${product.brandName} ${product.weightKg}KG (এক্সচেঞ্জ • ৳${price.toInt()}) কার্টে যোগ হয়েছে"
         }
     }
 
@@ -307,6 +307,7 @@ class MainViewModel(val repo: GasRepository) : ViewModel() {
         fullAddress: String,
         instructions: String,
         deliveryOption: String = DeliveryOptions.HOME_2KM,
+        distanceKm: Double = -1.0,
         onSuccess: (OnlineOrderEntity) -> Unit,
     ) {
         val user = _currentUser.value
@@ -329,6 +330,7 @@ class MainViewModel(val repo: GasRepository) : ViewModel() {
                 instructions = instructions,
                 clientRequestId = reqId,
                 deliveryOption = deliveryOption,
+                distanceKm = distanceKm,
             ).onSuccess { order ->
                 _cart.value = emptyList()
                 _pendingCheckoutRequestId.value = UUID.randomUUID().toString()

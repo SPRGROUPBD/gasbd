@@ -20,6 +20,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PointOfSale
 import androidx.compose.material.icons.outlined.ReceiptLong
@@ -32,6 +33,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -52,6 +54,8 @@ import com.example.core.InvoiceHelper
 import com.example.core.LocalAppLanguage
 import com.example.core.formatBdt
 import com.example.core.formatDateTime
+import com.example.core.toSafeDouble
+import com.example.core.toSafeInt
 import com.example.core.tr
 import com.example.data.CustomerEntity
 import com.example.data.CylinderLedgerEntity
@@ -81,6 +85,7 @@ fun AdminSalesScreen(
         depositAmount: Double, discount: Double, deliveryCharge: Double, paidAmount: Double
     ) -> Unit,
     onViewInvoice: (InvoiceData) -> Unit,
+    onOpenProducts: () -> Unit = {},
 ) {
     val lang = LocalAppLanguage.current
     var showCreate by remember { mutableStateOf(false) }
@@ -138,27 +143,38 @@ fun AdminSalesScreen(
         }
     }
 
-    if (showCreate && products.isNotEmpty()) {
+    if (showCreate && products.isEmpty()) {
+        AlertDialog(
+            onDismissRequest = { showCreate = false },
+            title = { Text(tr(lang, "আগে পণ্য যোগ করুন", "Add a Product First")) },
+            text = { Text(tr(lang, "বিক্রি রেকর্ড করার আগে স্টক ও পণ্য মেনু থেকে অন্তত একটি সিলিন্ডার পণ্য যোগ করুন।", "Please add at least one LPG cylinder product with stock before recording a sale.")) },
+            confirmButton = {
+                Button(onClick = { showCreate = false; onOpenProducts() }) {
+                    Text(tr(lang, "পণ্য যোগ করুন", "Go to Products"))
+                }
+            },
+            dismissButton = { TextButton(onClick = { showCreate = false }) { Text(tr(lang, "বন্ধ", "Close")) } },
+        )
+    } else if (showCreate) {
         var saleType by remember { mutableStateOf("EXCHANGE") }
         var paymentMode by remember { mutableStateOf("CASH") }
-        var selectedProduct by remember { mutableStateOf(products.first()) }
+        var selectedProduct by remember(products) { mutableStateOf(products.first()) }
         var selectedCustomer by remember { mutableStateOf<CustomerEntity?>(null) }
         var custName by remember { mutableStateOf("Walk-in Customer") }
         var custPhone by remember { mutableStateOf("") }
         var qty by remember { mutableStateOf("1") }
-        var unitPrice by remember { mutableStateOf(selectedProduct.sellingPrice.toString()) }
+        var unitPrice by remember { mutableStateOf(selectedProduct.sellingPrice.toString().removeSuffix(".0")) }
         var emptyRcv by remember { mutableStateOf("1") }
-        var deposit by remember { mutableStateOf(settings.defaultDepositAmount.toString()) }
         var discount by remember { mutableStateOf("0") }
         var delivery by remember { mutableStateOf("0") }
         var paid by remember { mutableStateOf("") }
+        var errorMsg by remember { mutableStateOf<String?>(null) }
 
-        val q = qty.toIntOrNull() ?: 1
-        val up = unitPrice.toDoubleOrNull() ?: selectedProduct.sellingPrice
-        val dep = if (saleType == "NEW_CYLINDER") (deposit.toDoubleOrNull() ?: 0.0) * q else 0.0
-        val disc = discount.toDoubleOrNull() ?: 0.0
-        val del = delivery.toDoubleOrNull() ?: 0.0
-        val computedTotal = ((q * up) + dep + del - disc).coerceAtLeast(0.0)
+        val q = qty.toSafeInt() ?: 0
+        val up = unitPrice.toSafeDouble() ?: 0.0
+        val disc = discount.toSafeDouble() ?: 0.0
+        val del = delivery.toSafeDouble() ?: 0.0
+        val computedTotal = ((q.coerceAtLeast(0) * up.coerceAtLeast(0.0)) + del - disc).coerceAtLeast(0.0)
 
         AlertDialog(
             onDismissRequest = { showCreate = false },
@@ -169,7 +185,8 @@ fun AdminSalesScreen(
                         listOf("WALK_IN", "EXCHANGE", "NEW_CYLINDER", "CUSTOMER").forEach { t ->
                             FilterChip(selected = saleType == t, onClick = {
                                 saleType = t
-                                if (t == "NEW_CYLINDER") emptyRcv = "0" else emptyRcv = qty
+                                emptyRcv = if (t == "NEW_CYLINDER") "0" else qty
+                                unitPrice = (if (t == "NEW_CYLINDER") selectedProduct.effectiveNewCylinderPrice else selectedProduct.sellingPrice).toString().removeSuffix(".0")
                             }, label = { Text(t.replace("_", " ")) })
                         }
                     }
@@ -183,7 +200,11 @@ fun AdminSalesScreen(
                         products.forEach { p ->
                             FilterChip(
                                 selected = selectedProduct.id == p.id,
-                                onClick = { selectedProduct = p; unitPrice = p.sellingPrice.toString() },
+                                onClick = {
+                                    selectedProduct = p
+                                    unitPrice = (if (saleType == "NEW_CYLINDER") p.effectiveNewCylinderPrice else p.sellingPrice).toString().removeSuffix(".0")
+                                    errorMsg = null
+                                },
                                 label = { Text("${p.brandName} ${p.weightKg}KG (${p.availableOnlineStock})") },
                             )
                         }
@@ -203,28 +224,46 @@ fun AdminSalesScreen(
                     OutlinedTextField(custName, { custName = it }, label = { Text(tr(lang, "গ্রাহকের নাম", "Customer Name")) }, singleLine = true)
                     OutlinedTextField(custPhone, { custPhone = it }, label = { Text(tr(lang, "মোবাইল", "Phone")) }, singleLine = true)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(qty, { qty = it; if (saleType != "NEW_CYLINDER") emptyRcv = it }, label = { Text(tr(lang, "পরিমাণ", "Qty")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
-                        OutlinedTextField(unitPrice, { unitPrice = it }, label = { Text(tr(lang, "দর ৳", "Rate ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(qty, { qty = it; errorMsg = null; if (saleType != "NEW_CYLINDER") emptyRcv = it }, label = { Text(tr(lang, "পরিমাণ", "Qty")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(unitPrice, { unitPrice = it; errorMsg = null }, label = { Text(if (saleType == "NEW_CYLINDER") tr(lang, "নতুন দর ৳", "New Rate ৳") else tr(lang, "এক্সচেঞ্জ দর ৳", "Exch Rate ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f), singleLine = true)
                     }
                     if (saleType == "NEW_CYLINDER") {
-                        OutlinedTextField(deposit, { deposit = it }, label = { Text(tr(lang, "প্রতি সিলিন্ডার ডিপোজিট ৳", "Deposit / Unit ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                        Text(
+                            tr(lang, "নতুন সিলিন্ডার বিক্রয় — খালি ফেরত নেই এবং সিলিন্ডার বাবদ কোনো টাকা ফেরতযোগ্য নয়।", "New cylinder outright sale — no empty return and non-refundable."),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = BrandTeal,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     } else {
-                        OutlinedTextField(emptyRcv, { emptyRcv = it }, label = { Text(tr(lang, "খালি সিলিন্ডার প্রাপ্ত", "Empty Received")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                        OutlinedTextField(emptyRcv, { emptyRcv = it }, label = { Text(tr(lang, "খালি সিলিন্ডার প্রাপ্ত (টাকা ফেরত নেই)", "Empty Received (No Refund)")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(discount, { discount = it }, label = { Text(tr(lang, "ছাড় ৳", "Discount")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
-                        OutlinedTextField(delivery, { delivery = it }, label = { Text(tr(lang, "ডেলিভারি", "Delivery")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(discount, { discount = it }, label = { Text(tr(lang, "ছাড় ৳", "Discount")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(delivery, { delivery = it }, label = { Text(tr(lang, "ডেলিভারি", "Delivery")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f), singleLine = true)
                     }
                     Text("${tr(lang, "সর্বমোট", "Total")}: ${formatBdt(computedTotal)}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = BrandTeal)
-                    OutlinedTextField(paid, { paid = it }, label = { Text(tr(lang, "প্রাপ্ত টাকা (খালি রাখলে পূর্ণ)", "Paid ৳ (blank = full)")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                    OutlinedTextField(paid, { paid = it }, label = { Text(tr(lang, "প্রাপ্ত টাকা (খালি রাখলে পূর্ণ)", "Paid ৳ (blank = full)")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
+                    errorMsg?.let { Text(it, color = StatusError, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold) }
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    val paidAmt = paid.toDoubleOrNull() ?: if (paymentMode == "CREDIT") 0.0 else computedTotal
+                    if (q <= 0) {
+                        errorMsg = tr(lang, "পরিমাণ ০ এর বেশি দিন", "Quantity must be greater than 0")
+                        return@Button
+                    }
+                    if (up <= 0.0) {
+                        errorMsg = tr(lang, "সঠিক বিক্রয় দর দিন", "Unit price must be greater than 0")
+                        return@Button
+                    }
+                    if (q > selectedProduct.availableOnlineStock) {
+                        errorMsg = tr(lang, "পর্যাপ্ত স্টক নেই (উপলব্ধ: ${selectedProduct.availableOnlineStock})", "Insufficient stock (Available: ${selectedProduct.availableOnlineStock})")
+                        return@Button
+                    }
+                    val paidAmt = paid.toSafeDouble() ?: if (paymentMode == "CREDIT") 0.0 else computedTotal
                     onCreateSale(
                         saleType, paymentMode, selectedCustomer?.id, custName, custPhone,
-                        selectedProduct.id, q, up, emptyRcv.toIntOrNull() ?: 0, dep, disc, del, paidAmt
+                        selectedProduct.id, q, up, if (saleType == "NEW_CYLINDER") 0 else (emptyRcv.toSafeInt() ?: 0), 0.0, disc, del, paidAmt
                     )
                     showCreate = false
                 }) { Text(tr(lang, "বিক্রি সংরক্ষণ", "Complete Sale")) }
@@ -242,6 +281,8 @@ fun AdminPurchasesScreen(
     products: List<ProductEntity>,
     onBack: () -> Unit,
     onCreatePurchase: (supplierId: String, productId: String, filled: Int, empty: Int, rate: Double, transport: Double, other: Double, paid: Double, inv: String) -> Unit,
+    onOpenSuppliers: () -> Unit = {},
+    onOpenProducts: () -> Unit = {},
 ) {
     val lang = LocalAppLanguage.current
     var showAdd by remember { mutableStateOf(false) }
@@ -271,48 +312,94 @@ fun AdminPurchasesScreen(
         }
     }
 
-    if (showAdd && suppliers.isNotEmpty() && products.isNotEmpty()) {
-        var sup by remember { mutableStateOf(suppliers.first()) }
-        var prod by remember { mutableStateOf(products.first()) }
+    if (showAdd && (suppliers.isEmpty() || products.isEmpty())) {
+        val missingSuppliers = suppliers.isEmpty()
+        AlertDialog(
+            onDismissRequest = { showAdd = false },
+            title = { Text(tr(lang, "ক্রয়ের আগে তথ্য প্রয়োজন", "Setup Required")) },
+            text = {
+                Text(
+                    when {
+                        suppliers.isEmpty() && products.isEmpty() ->
+                            tr(lang, "ক্রয় এন্ট্রি করার আগে অন্তত একটি সাপ্লায়ার এবং একটি পণ্য যোগ করুন।", "Add at least one Supplier and one Product before recording a purchase.")
+                        suppliers.isEmpty() ->
+                            tr(lang, "ক্রয় এন্ট্রি করার আগে অন্তত একটি সাপ্লায়ার যোগ করুন।", "Add at least one Supplier before recording a purchase.")
+                        else ->
+                            tr(lang, "ক্রয় এন্ট্রি করার আগে অন্তত একটি পণ্য যোগ করুন।", "Add at least one Product before recording a purchase.")
+                    }
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showAdd = false
+                    if (missingSuppliers) onOpenSuppliers() else onOpenProducts()
+                }) {
+                    Text(if (missingSuppliers) tr(lang, "সাপ্লায়ার যোগ", "Add Supplier") else tr(lang, "পণ্য যোগ", "Add Product"))
+                }
+            },
+            dismissButton = { TextButton(onClick = { showAdd = false }) { Text(tr(lang, "বন্ধ", "Close")) } },
+        )
+    } else if (showAdd) {
+        var sup by remember(suppliers) { mutableStateOf(suppliers.first()) }
+        var prod by remember(products) { mutableStateOf(products.first()) }
         var filled by remember { mutableStateOf("10") }
         var empty by remember { mutableStateOf("0") }
-        var rate by remember { mutableStateOf(prod.purchasePrice.toString()) }
+        var rate by remember { mutableStateOf(prod.purchasePrice.toString().removeSuffix(".0")) }
         var transport by remember { mutableStateOf("0") }
         var other by remember { mutableStateOf("0") }
         var paid by remember { mutableStateOf("") }
         var inv by remember { mutableStateOf("") }
+        var errorMsg by remember { mutableStateOf<String?>(null) }
+
+        val fQty = filled.toSafeInt() ?: 0
+        val eQty = empty.toSafeInt() ?: 0
+        val rVal = rate.toSafeDouble() ?: 0.0
+        val trVal = transport.toSafeDouble() ?: 0.0
+        val otVal = other.toSafeDouble() ?: 0.0
+        val total = (fQty.coerceAtLeast(0) * rVal.coerceAtLeast(0.0)) + trVal.coerceAtLeast(0.0) + otVal.coerceAtLeast(0.0)
+        val paidVal = paid.toSafeDouble() ?: 0.0
+        val due = (total - paidVal).coerceAtLeast(0.0)
 
         AlertDialog(
             onDismissRequest = { showAdd = false },
             title = { Text(tr(lang, "নতুন ক্রয় এন্ট্রি", "New Purchase")) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(tr(lang, "সাপ্লায়ার", "Supplier"), style = MaterialTheme.typography.labelMedium)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         suppliers.forEach { s -> FilterChip(selected = sup.id == s.id, onClick = { sup = s }, label = { Text(s.name) }) }
                     }
+                    Text(tr(lang, "পণ্য", "Product"), style = MaterialTheme.typography.labelMedium)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        products.forEach { p -> FilterChip(selected = prod.id == p.id, onClick = { prod = p; rate = p.purchasePrice.toString() }, label = { Text("${p.brandName} ${p.weightKg}KG") }) }
+                        products.forEach { p -> FilterChip(selected = prod.id == p.id, onClick = { prod = p; rate = p.purchasePrice.toString().removeSuffix(".0") }, label = { Text("${p.brandName} ${p.weightKg}KG") }) }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(filled, { filled = it }, label = { Text(tr(lang, "ভর্তি সংখ্যা", "Filled Qty")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
-                        OutlinedTextField(empty, { empty = it }, label = { Text(tr(lang, "খালি সংখ্যা", "Empty Qty")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(filled, { filled = it; errorMsg = null }, label = { Text(tr(lang, "ভর্তি সংখ্যা", "Filled Qty")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(empty, { empty = it; errorMsg = null }, label = { Text(tr(lang, "খালি সংখ্যা", "Empty Qty")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
                     }
-                    OutlinedTextField(rate, { rate = it }, label = { Text(tr(lang, "ক্রয় দর ৳", "Purchase Rate ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                    OutlinedTextField(rate, { rate = it; errorMsg = null }, label = { Text(tr(lang, "ক্রয় দর ৳", "Purchase Rate ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(transport, { transport = it }, label = { Text(tr(lang, "পরিবহন", "Transport")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
-                        OutlinedTextField(other, { other = it }, label = { Text(tr(lang, "অন্যান্য", "Other")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(transport, { transport = it }, label = { Text(tr(lang, "পরিবহন", "Transport")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(other, { other = it }, label = { Text(tr(lang, "অন্যান্য", "Other")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f), singleLine = true)
                     }
-                    OutlinedTextField(paid, { paid = it }, label = { Text(tr(lang, "পরিশোধিত ৳", "Paid Amount ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                    Text(
+                        "${tr(lang, "মোট", "Total")}: ${formatBdt(total)}  •  ${tr(lang, "বাকি", "Due")}: ${formatBdt(due)}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = BrandTeal,
+                    )
+                    OutlinedTextField(paid, { paid = it }, label = { Text(tr(lang, "পরিশোধিত ৳", "Paid Amount ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
                     OutlinedTextField(inv, { inv = it }, label = { Text(tr(lang, "ইনভয়েস নং (ঐচ্ছিক)", "Invoice #")) }, singleLine = true)
+                    errorMsg?.let { Text(it, color = StatusError, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold) }
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    onCreatePurchase(
-                        sup.id, prod.id, filled.toIntOrNull() ?: 0, empty.toIntOrNull() ?: 0,
-                        rate.toDoubleOrNull() ?: 0.0, transport.toDoubleOrNull() ?: 0.0,
-                        other.toDoubleOrNull() ?: 0.0, paid.toDoubleOrNull() ?: 0.0, inv
-                    )
+                    if (fQty <= 0 && eQty <= 0) {
+                        errorMsg = tr(lang, "ভর্তি বা খালি সিলিন্ডার সংখ্যা দিন", "Enter filled or empty quantity")
+                        return@Button
+                    }
+                    onCreatePurchase(sup.id, prod.id, fQty.coerceAtLeast(0), eQty.coerceAtLeast(0), rVal.coerceAtLeast(0.0), trVal.coerceAtLeast(0.0), otVal.coerceAtLeast(0.0), paidVal.coerceAtLeast(0.0), inv)
                     showAdd = false
                 }) { Text(tr(lang, "সংরক্ষণ", "Save")) }
             },
@@ -329,13 +416,16 @@ fun AdminCustomersScreen(
     onSaveCustomer: (CustomerEntity) -> Unit,
 ) {
     val lang = LocalAppLanguage.current
-    var showAdd by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<CustomerEntity?>(null) }
 
     Scaffold(
         topBar = { SubScreenHeader(tr(lang, "গ্রাহক ও লেজার", "Customers & Ledger"), onBack) },
-        floatingActionButton = { FloatingActionButton(onClick = { showAdd = true }) { Icon(Icons.Outlined.Add, "Add Customer") } },
+        floatingActionButton = { FloatingActionButton(onClick = { editing = CustomerEntity("", "", "", "") }) { Icon(Icons.Outlined.Add, "Add Customer") } },
     ) { pad ->
         LazyColumn(modifier = Modifier.fillMaxSize().padding(pad), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (customers.isEmpty()) {
+                item { EmptyStateView(tr(lang, "কোনো গ্রাহক নেই", "No customers yet"), tr(lang, "+ বাটনে ট্যাপ করে গ্রাহক যোগ করুন", "Tap + to add a customer")) }
+            }
             items(customers, key = { it.id }) { c ->
                 val cLedger = ledger.filter { it.customerId == c.id }.take(3)
                 Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -346,6 +436,9 @@ fun AdminCustomersScreen(
                             Column(Modifier.weight(1f)) {
                                 Text(c.name, fontWeight = FontWeight.Bold)
                                 Text("${c.phone} • ${c.address}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            IconButton(onClick = { editing = c }) {
+                                Icon(Icons.Outlined.Edit, contentDescription = "Edit Customer")
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -365,29 +458,44 @@ fun AdminCustomersScreen(
         }
     }
 
-    if (showAdd) {
-        var name by remember { mutableStateOf("") }
-        var phone by remember { mutableStateOf("") }
-        var addr by remember { mutableStateOf("") }
-        var due by remember { mutableStateOf("0") }
+    editing?.let { current ->
+        var name by remember(current) { mutableStateOf(current.name) }
+        var phone by remember(current) { mutableStateOf(current.phone) }
+        var addr by remember(current) { mutableStateOf(current.address) }
+        var due by remember(current) { mutableStateOf(if (current.openingDue > 0) current.openingDue.toString().removeSuffix(".0") else "0") }
+        var errorMsg by remember(current) { mutableStateOf<String?>(null) }
         AlertDialog(
-            onDismissRequest = { showAdd = false },
-            title = { Text(tr(lang, "নতুন গ্রাহক", "Add Customer")) },
+            onDismissRequest = { editing = null },
+            title = { Text(if (current.id.isBlank()) tr(lang, "নতুন গ্রাহক", "Add Customer") else tr(lang, "গ্রাহক সম্পাদনা", "Edit Customer")) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(name, { name = it }, label = { Text(tr(lang, "নাম", "Name")) }, singleLine = true)
-                    OutlinedTextField(phone, { phone = it }, label = { Text(tr(lang, "মোবাইল", "Phone")) }, singleLine = true)
+                    OutlinedTextField(name, { name = it; errorMsg = null }, label = { Text(tr(lang, "নাম *", "Name *")) }, singleLine = true)
+                    OutlinedTextField(phone, { phone = it; errorMsg = null }, label = { Text(tr(lang, "মোবাইল *", "Phone *")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone), singleLine = true)
                     OutlinedTextField(addr, { addr = it }, label = { Text(tr(lang, "ঠিকানা", "Address")) })
-                    OutlinedTextField(due, { due = it }, label = { Text(tr(lang, "প্রারম্ভিক বাকি ৳", "Opening Due ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                    if (current.id.isBlank()) {
+                        OutlinedTextField(due, { due = it }, label = { Text(tr(lang, "প্রারম্ভিক বাকি ৳", "Opening Due ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
+                    }
+                    errorMsg?.let { Text(it, color = StatusError, style = MaterialTheme.typography.labelSmall) }
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    onSaveCustomer(CustomerEntity("", name, phone, addr, openingDue = due.toDoubleOrNull() ?: 0.0))
-                    showAdd = false
+                    if (name.isBlank() || phone.isBlank()) {
+                        errorMsg = tr(lang, "নাম ও মোবাইল নম্বর দিন", "Name and phone are required")
+                        return@Button
+                    }
+                    onSaveCustomer(
+                        current.copy(
+                            name = name.trim(),
+                            phone = phone.trim(),
+                            address = addr.trim(),
+                            openingDue = if (current.id.isBlank()) (due.toSafeDouble() ?: 0.0) else current.openingDue,
+                        )
+                    )
+                    editing = null
                 }) { Text(tr(lang, "সংরক্ষণ", "Save")) }
             },
-            dismissButton = { TextButton(onClick = { showAdd = false }) { Text(tr(lang, "বাতিল", "Cancel")) } },
+            dismissButton = { TextButton(onClick = { editing = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
         )
     }
 }
@@ -399,22 +507,28 @@ fun AdminSuppliersScreen(
     onSaveSupplier: (SupplierEntity) -> Unit,
 ) {
     val lang = LocalAppLanguage.current
-    var showAdd by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<SupplierEntity?>(null) }
 
     Scaffold(
         topBar = { SubScreenHeader(tr(lang, "সাপ্লায়ার ব্যবস্থাপনা", "Suppliers"), onBack) },
-        floatingActionButton = { FloatingActionButton(onClick = { showAdd = true }) { Icon(Icons.Outlined.Add, "Add Supplier") } },
+        floatingActionButton = { FloatingActionButton(onClick = { editing = SupplierEntity("", "", "", "", "") }) { Icon(Icons.Outlined.Add, "Add Supplier") } },
     ) { pad ->
         LazyColumn(modifier = Modifier.fillMaxSize().padding(pad), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (suppliers.isEmpty()) {
+                item { EmptyStateView(tr(lang, "কোনো সাপ্লায়ার নেই", "No suppliers yet"), tr(lang, "+ বাটনে ট্যাপ করে সাপ্লায়ার যোগ করুন", "Tap + to add a supplier")) }
+            }
             items(suppliers, key = { it.id }) { s ->
                 Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Outlined.Storefront, null, tint = BrandTeal)
                             Spacer(Modifier.width(8.dp))
-                            Column {
+                            Column(Modifier.weight(1f)) {
                                 Text(s.name, fontWeight = FontWeight.Bold)
                                 Text("${s.company} • ${s.phone}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            IconButton(onClick = { editing = s }) {
+                                Icon(Icons.Outlined.Edit, contentDescription = "Edit Supplier")
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -427,29 +541,35 @@ fun AdminSuppliersScreen(
         }
     }
 
-    if (showAdd) {
-        var name by remember { mutableStateOf("") }
-        var company by remember { mutableStateOf("") }
-        var phone by remember { mutableStateOf("") }
-        var addr by remember { mutableStateOf("") }
+    editing?.let { current ->
+        var name by remember(current) { mutableStateOf(current.name) }
+        var company by remember(current) { mutableStateOf(current.company) }
+        var phone by remember(current) { mutableStateOf(current.phone) }
+        var addr by remember(current) { mutableStateOf(current.address) }
+        var errorMsg by remember(current) { mutableStateOf<String?>(null) }
         AlertDialog(
-            onDismissRequest = { showAdd = false },
-            title = { Text(tr(lang, "নতুন সাপ্লায়ার", "Add Supplier")) },
+            onDismissRequest = { editing = null },
+            title = { Text(if (current.id.isBlank()) tr(lang, "নতুন সাপ্লায়ার", "Add Supplier") else tr(lang, "সাপ্লায়ার সম্পাদনা", "Edit Supplier")) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(name, { name = it }, label = { Text(tr(lang, "নাম", "Name")) }, singleLine = true)
+                    OutlinedTextField(name, { name = it; errorMsg = null }, label = { Text(tr(lang, "নাম *", "Name *")) }, singleLine = true)
                     OutlinedTextField(company, { company = it }, label = { Text(tr(lang, "কোম্পানি", "Company")) }, singleLine = true)
-                    OutlinedTextField(phone, { phone = it }, label = { Text(tr(lang, "মোবাইল", "Phone")) }, singleLine = true)
+                    OutlinedTextField(phone, { phone = it }, label = { Text(tr(lang, "মোবাইল", "Phone")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone), singleLine = true)
                     OutlinedTextField(addr, { addr = it }, label = { Text(tr(lang, "ঠিকানা", "Address")) })
+                    errorMsg?.let { Text(it, color = StatusError, style = MaterialTheme.typography.labelSmall) }
                 }
             },
             confirmButton = {
                 Button(onClick = {
-                    onSaveSupplier(SupplierEntity("", name, company, phone, addr))
-                    showAdd = false
+                    if (name.isBlank()) {
+                        errorMsg = tr(lang, "সাপ্লায়ারের নাম লিখুন", "Supplier name is required")
+                        return@Button
+                    }
+                    onSaveSupplier(current.copy(name = name.trim(), company = company.trim(), phone = phone.trim(), address = addr.trim()))
+                    editing = null
                 }) { Text(tr(lang, "সংরক্ষণ", "Save")) }
             },
-            dismissButton = { TextButton(onClick = { showAdd = false }) { Text(tr(lang, "বাতিল", "Cancel")) } },
+            dismissButton = { TextButton(onClick = { editing = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
         )
     }
 }

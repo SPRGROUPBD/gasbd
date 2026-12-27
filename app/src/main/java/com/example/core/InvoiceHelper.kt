@@ -51,7 +51,9 @@ object InvoiceHelper {
         dateMillis = order.createdAt,
         customerName = order.customerName,
         customerPhone = order.phone,
-        deliveryAddress = "${DeliveryOptions.label(order.deliveryOption, false)} — ${order.deliveryAddress}, ${order.area}, ${order.district}",
+        deliveryAddress = "${DeliveryOptions.label(order.deliveryOption, false)}" +
+            (if (order.distanceKm >= 0) " (${LocationHelper.formatKm(order.distanceKm)})" else "") +
+            " — ${order.deliveryAddress}, ${order.area}, ${order.district}",
         lines = items.map {
             val tag = if (it.isNewCylinder) " (New)" else " (Exchange)"
             InvoiceLine("${it.brandName} ${it.weightKg}KG$tag", it.qty, it.unitPrice, it.lineTotal)
@@ -188,6 +190,7 @@ object InvoiceHelper {
             c.drawText("Payment Method: ${invoice.paymentMethod}   |   Status: ${invoice.paymentStatus}", 48f, y + 46f, bodyInk)
         }
 
+        c.drawText("Policy: Exchange requires same-brand empty cylinder. No money is refunded for cylinders.", 36f, 782f, mutedPaint)
         c.drawText("Thank you for choosing ${settings.shopNameEn} — Safe LPG Energy!", 36f, 800f, mutedPaint)
 
         doc.finishPage(page)
@@ -231,6 +234,7 @@ object InvoiceHelper {
             appendLine("Method: ${invoice.paymentMethod}")
             appendLine("Status: ${invoice.paymentStatus}")
             appendLine(sep)
+            appendLine("No cylinder money refund.")
             appendLine("Safe Cooking. Thank You!".center(cols))
             appendLine("\n\n")
         }

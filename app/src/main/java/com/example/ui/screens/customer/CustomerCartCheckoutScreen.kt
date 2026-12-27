@@ -1,5 +1,8 @@
 package com.example.ui.screens.customer
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -19,6 +22,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Payments
 import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material.icons.outlined.ShoppingCart
@@ -37,18 +41,24 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.core.LocalAppLanguage
+import com.example.core.LocationHelper
 import com.example.core.formatBdt
 import com.example.core.tr
+import kotlinx.coroutines.launch
 import com.example.data.AppUserEntity
 import com.example.data.CartItem
 import com.example.data.CustomerAddressEntity
@@ -74,12 +84,20 @@ fun CustomerCartCheckoutScreen(
     onSaveAddress: (CustomerAddressEntity) -> Unit,
     onDeleteAddress: (String) -> Unit,
     onRequireLogin: () -> Unit,
-    onPlaceOrder: (name: String, phone: String, district: String, area: String, fullAddr: String, instructions: String, deliveryOption: String) -> Unit,
+    onPlaceOrder: (name: String, phone: String, district: String, area: String, fullAddr: String, instructions: String, deliveryOption: String, distanceKm: Double) -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val lang = LocalAppLanguage.current
     val areas = remember(settings.serviceAreasCsv) { settings.serviceAreasCsv.split(",").map { it.trim() }.filter { it.isNotBlank() } }
+    val hasStoreCoords = settings.storeLat != 0.0 || settings.storeLng != 0.0
 
     var deliveryOption by remember { mutableStateOf(DeliveryOptions.HOME_2KM) }
+    var detectedDistanceKm by remember { mutableDoubleStateOf(-1.0) }
+    var isDetectingLocation by remember { mutableStateOf(false) }
+    var locationMessage by remember { mutableStateOf<String?>(null) }
+    var outsideDeliveryArea by remember { mutableStateOf(false) }
+
     var recipient by remember(user?.id) { mutableStateOf(user?.name ?: "") }
     var phone by remember(user?.id) { mutableStateOf(user?.phone ?: "") }
     var district by remember { mutableStateOf("Dhaka") }
@@ -87,6 +105,73 @@ fun CustomerCartCheckoutScreen(
     var fullAddress by remember(user?.id) { mutableStateOf(user?.address ?: "") }
     var instructions by remember { mutableStateOf("") }
     var showConfirm by remember { mutableStateOf(false) }
+
+    fun detectAndCalculateDistance() {
+        if (!hasStoreCoords) {
+            locationMessage = tr(
+                lang,
+                "দোকানের GPS লোকেশন এখনো সেট করা হয়নি। নিচ থেকে ডেলিভারি অপশন নির্বাচন করুন।",
+                "Store GPS coordinates are not configured yet. Please select a delivery option below.",
+            )
+            return
+        }
+        isDetectingLocation = true
+        locationMessage = null
+        scope.launch {
+            LocationHelper.getCurrentCoordinates(context)
+                .onSuccess { (lat, lng) ->
+                    val km = LocationHelper.distanceKm(lat, lng, settings.storeLat, settings.storeLng)
+                    detectedDistanceKm = km
+                    when {
+                        km <= 2.0 -> {
+                            deliveryOption = DeliveryOptions.HOME_2KM
+                            outsideDeliveryArea = false
+                            locationMessage = tr(
+                                lang,
+                                "দূরত্ব: ${LocationHelper.formatKm(km)} — ২ কিমি হোম ডেলিভারি (${formatBdt(settings.deliveryCharge2Km)}) স্বয়ংক্রিয়ভাবে নির্বাচিত।",
+                                "Distance: ${LocationHelper.formatKm(km)} — 2 KM Home Delivery (${formatBdt(settings.deliveryCharge2Km)}) auto-selected.",
+                            )
+                        }
+                        km <= 3.0 -> {
+                            deliveryOption = DeliveryOptions.HOME_3KM
+                            outsideDeliveryArea = false
+                            locationMessage = tr(
+                                lang,
+                                "দূরত্ব: ${LocationHelper.formatKm(km)} — ৩ কিমি হোম ডেলিভারি (${formatBdt(settings.deliveryCharge3Km)}) স্বয়ংক্রিয়ভাবে নির্বাচিত।",
+                                "Distance: ${LocationHelper.formatKm(km)} — 3 KM Home Delivery (${formatBdt(settings.deliveryCharge3Km)}) auto-selected.",
+                            )
+                        }
+                        else -> {
+                            deliveryOption = DeliveryOptions.STORE_PICKUP
+                            outsideDeliveryArea = true
+                            locationMessage = tr(
+                                lang,
+                                "দূরত্ব: ${LocationHelper.formatKm(km)} — ৩ কিমি হোম ডেলিভারি এরিয়ার বাইরে। স্টোর পিকআপ (৳0) নির্বাচিত হয়েছে।",
+                                "Distance: ${LocationHelper.formatKm(km)} — Outside 3 KM delivery zone. Store Pickup (৳0) selected.",
+                            )
+                        }
+                    }
+                }
+                .onFailure {
+                    locationMessage = it.message ?: tr(lang, "লোকেশন শনাক্ত করা যায়নি", "Could not detect location")
+                }
+            isDetectingLocation = false
+        }
+    }
+
+    val locationPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants.values.any { it }) detectAndCalculateDistance()
+        else locationMessage = tr(lang, "লোকেশন অনুমতি দেওয়া হয়নি", "Location permission denied")
+    }
+
+    // Automatically detect distance once on checkout open if permission is already granted & store GPS is set
+    LaunchedEffect(hasStoreCoords, cart.isNotEmpty()) {
+        if (cart.isNotEmpty() && hasStoreCoords && detectedDistanceKm < 0 && LocationHelper.hasLocationPermission(context)) {
+            detectAndCalculateDistance()
+        }
+    }
 
     val isStorePickup = deliveryOption == DeliveryOptions.STORE_PICKUP
 
@@ -129,7 +214,7 @@ fun CustomerCartCheckoutScreen(
                     Column(Modifier.weight(1f)) {
                         Text("${item.product.brandName} ${item.product.weightKg}KG", fontWeight = FontWeight.Bold)
                         StatusPill(
-                            if (item.isNewCylinder) tr(lang, "নতুন (+ডিপোজিট ${formatBdt(item.depositPerUnit)})", "New (+Dep ${formatBdt(item.depositPerUnit)})")
+                            if (item.isNewCylinder) tr(lang, "নতুন সিলিন্ডার (${formatBdt(item.unitPrice)} • অফেরতযোগ্য)", "New Cylinder (${formatBdt(item.unitPrice)} • Non-refundable)")
                             else tr(lang, "এক্সচেঞ্জ: ${item.requiredEmptyCylinderLabel} খালি x${item.expectedEmptyReturn}", "Exchange: ${item.requiredEmptyCylinderLabel} empty x${item.expectedEmptyReturn}"),
                             if (item.isNewCylinder) StatusWarning else BrandTeal,
                         )
@@ -167,14 +252,14 @@ fun CustomerCartCheckoutScreen(
                             if (expectedEmptyReturn > 0) {
                                 tr(
                                     lang,
-                                    "একই ব্র্যান্ডের খালি সিলিন্ডার ফেরত দিতে হবে: $emptyBreakdown",
-                                    "Must return exact same-brand empty cylinder(s): $emptyBreakdown",
+                                    "একই ব্র্যান্ডের খালি সিলিন্ডার ফেরত দিতে হবে: $emptyBreakdown\n(সিলিন্ডার বাবদ কোনো টাকা ফেরতযোগ্য নয়)",
+                                    "Must return exact same-brand empty cylinder(s): $emptyBreakdown\n(No money is refunded for cylinders)",
                                 )
                             } else {
                                 tr(
                                     lang,
-                                    "নতুন সিলিন্ডার অর্ডার — কোনো খালি সিলিন্ডার ফেরত লাগবে না।",
-                                    "New cylinder order — no empty cylinder return required.",
+                                    "নতুন সিলিন্ডার অর্ডার — খালি ফেরত লাগবে না (অফেরতযোগ্য)।",
+                                    "New cylinder order — no empty return required (non-refundable).",
                                 )
                             },
                             style = MaterialTheme.typography.bodySmall,
@@ -190,7 +275,7 @@ fun CustomerCartCheckoutScreen(
             }
         }
 
-        // Delivery Method Selector (2 KM = ৳30 / 3 KM = ৳50 / Store Pickup = ৳0)
+        // Delivery Method Selector (Auto-detect GPS KM + 2 KM / 3 KM / Store Pickup)
         item {
             Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -199,6 +284,43 @@ fun CustomerCartCheckoutScreen(
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                     )
+                    OutlinedButton(
+                        enabled = !isDetectingLocation,
+                        onClick = {
+                            if (LocationHelper.hasLocationPermission(context)) {
+                                detectAndCalculateDistance()
+                            } else {
+                                locationPermLauncher.launch(
+                                    arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("auto_detect_distance_btn"),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Icon(Icons.Outlined.MyLocation, null)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (isDetectingLocation) tr(lang, "GPS দূরত্ব হিসাব হচ্ছে...", "Detecting location & KM...")
+                            else tr(lang, "আমার লোকেশন থেকে দোকানের দূরত্ব হিসাব করুন", "Auto-Detect Location & Distance (KM)"),
+                        )
+                    }
+                    locationMessage?.let { msg ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (outsideDeliveryArea) MaterialTheme.colorScheme.errorContainer
+                            else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                msg,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (outsideDeliveryArea) StatusError else BrandEmerald,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                    }
                     val options = listOf(
                         Triple(
                             DeliveryOptions.HOME_2KM,
@@ -358,13 +480,17 @@ fun CustomerCartCheckoutScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                    SummaryRow(tr(lang, "গ্যাস মূল্য", "Gas Subtotal"), formatBdt(gasSubtotal))
-                    if (depositTotal > 0) SummaryRow(tr(lang, "সিলিন্ডার ডিপোজিট (আলাদা)", "Cylinder Deposit"), formatBdt(depositTotal))
+                    SummaryRow(tr(lang, "পণ্যের মূল্য", "Subtotal"), formatBdt(gasSubtotal))
                     SummaryRow(
                         DeliveryOptions.label(deliveryOption, lang.code == "bn"),
                         if (deliveryCharge <= 0.0) "৳0" else formatBdt(deliveryCharge),
                     )
                     SummaryRow(tr(lang, "মোট প্রদেয় (COD)", "Total Payable (COD)"), formatBdt(grandTotal), bold = true)
+                    Text(
+                        tr(lang, "সিলিন্ডার বাবদ কোনো টাকা ফেরতযোগ্য নয়।", "No money is refunded for cylinders."),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Spacer(Modifier.height(6.dp))
                     if (user == null) {
                         Button(
@@ -400,7 +526,13 @@ fun CustomerCartCheckoutScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("${tr(lang, "গ্রাহক", "Customer")}: $recipient ($phone)", fontWeight = FontWeight.SemiBold)
-                    Text("${tr(lang, "ধরন", "Method")}: ${DeliveryOptions.label(deliveryOption, lang.code == "bn")}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = BrandTeal)
+                    Text(
+                        "${tr(lang, "ধরন", "Method")}: ${DeliveryOptions.label(deliveryOption, lang.code == "bn")}" +
+                            if (detectedDistanceKm >= 0) " (${LocationHelper.formatKm(detectedDistanceKm)})" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = BrandTeal,
+                    )
                     Text(
                         if (isStorePickup) "${tr(lang, "পিকআপ ঠিকানা", "Pickup Shop")}: ${settings.address}"
                         else "${tr(lang, "ঠিকানা", "Address")}: $fullAddress, $area, $district",
@@ -412,7 +544,7 @@ fun CustomerCartCheckoutScreen(
                     }
                     HorizontalDivider()
                     Text("${tr(lang, "খালি সিলিন্ডার ফেরত (একই ব্র্যান্ড)", "Expected Empty Return (Same Brand)")}: $expectedEmptyReturn${if (emptyBreakdown.isNotBlank()) " ($emptyBreakdown)" else ""}", fontWeight = FontWeight.Bold, color = BrandEmerald)
-                    if (depositTotal > 0) Text("${tr(lang, "ডিপোজিট", "Deposit")}: ${formatBdt(depositTotal)}", style = MaterialTheme.typography.bodySmall)
+                    Text("${tr(lang, "সিলিন্ডার বাবদ কোনো টাকা ফেরতযোগ্য নয়।", "No money is refunded for cylinders.")}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text("${tr(lang, "ডেলিভারি চার্জ", "Delivery Charge")}: ${formatBdt(deliveryCharge)}", style = MaterialTheme.typography.bodySmall)
                     Text("${tr(lang, "মোট প্রদেয় (COD)", "Total Payable (COD)")}: ${formatBdt(grandTotal)}", fontWeight = FontWeight.Bold)
                     Text(tr(lang, "পেমেন্ট: শুধুমাত্র ক্যাশ অন ডেলিভারি", "Payment Method: Cash on Delivery"), style = MaterialTheme.typography.labelSmall)
@@ -431,6 +563,7 @@ fun CustomerCartCheckoutScreen(
                             if (isStorePickup) "Store Pickup — ${settings.address}" else fullAddress,
                             instructions,
                             deliveryOption,
+                            detectedDistanceKm,
                         )
                     },
                     modifier = Modifier.testTag("final_place_order_btn"),

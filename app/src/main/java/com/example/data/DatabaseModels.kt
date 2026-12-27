@@ -59,6 +59,8 @@ data class ShopSettingsEntity(
     val deliveryCharge: Double = 30.0,
     val deliveryCharge2Km: Double = 30.0,
     val deliveryCharge3Km: Double = 50.0,
+    val storeLat: Double = 0.0,
+    val storeLng: Double = 0.0,
     val minOrderQty: Int = 1,
     val openingHours: String = "8:00 AM - 10:00 PM",
     val defaultDepositAmount: Double = 1400.0,
@@ -107,7 +109,8 @@ data class ProductEntity(
     val name: String,
     val weightKg: Int,
     val purchasePrice: Double,
-    val sellingPrice: Double,
+    val sellingPrice: Double,        // Exchange / Refill selling price (requires same-brand empty return)
+    val newCylinderPrice: Double = 0.0, // Complete New Cylinder selling price (non-refundable, no empty return)
     val filledStock: Int,
     val emptyStock: Int,
     val damagedStock: Int = 0,
@@ -122,6 +125,7 @@ data class ProductEntity(
     val updatedAt: Long = System.currentTimeMillis(),
 ) {
     val availableOnlineStock: Int get() = (filledStock - reservedStock).coerceAtLeast(0)
+    val effectiveNewCylinderPrice: Double get() = if (newCylinderPrice > 0.0) newCylinderPrice else sellingPrice
 }
 
 @Entity(tableName = "stock_movements")
@@ -254,6 +258,7 @@ data class OnlineOrderEntity(
     val isNewCylinderOrder: Boolean = false,
     val depositAmount: Double = 0.0,
     val deliveryOption: String = DeliveryOptions.HOME_2KM,
+    val distanceKm: Double = -1.0,
     val deliveryCharge: Double = 0.0,
     val discount: Double = 0.0,
     val subtotal: Double = 0.0,
@@ -402,14 +407,15 @@ data class CartItem(
 ) {
     /**
      * Mandatory automatic empty cylinder return rule:
-     * Exchange items require exactly 1 empty cylinder per filled cylinder ordered.
-     * New Cylinder items require 0 empty returns and charge cylinder deposit separately.
+     * Exchange items require exactly 1 same-brand empty cylinder per filled cylinder ordered (no money refund).
+     * New Cylinder items are sold outright at newCylinderPrice with 0 empty returns and 0 refundable deposit.
      */
     val expectedEmptyReturn: Int get() = if (isNewCylinder) 0 else qty
     val requiredEmptyCylinderLabel: String get() = "${product.brandName} ${product.weightKg}KG"
-    val gasSubtotal: Double get() = product.sellingPrice * qty
-    val depositSubtotal: Double get() = if (isNewCylinder) depositPerUnit * qty else 0.0
-    val lineTotal: Double get() = gasSubtotal + depositSubtotal
+    val unitPrice: Double get() = if (isNewCylinder) product.effectiveNewCylinderPrice else product.sellingPrice
+    val gasSubtotal: Double get() = unitPrice * qty
+    val depositSubtotal: Double get() = 0.0
+    val lineTotal: Double get() = gasSubtotal
 }
 
 /**

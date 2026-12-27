@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.util.Log
+import com.google.firebase.database.ChildEventListener
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.DatabaseReference
@@ -72,6 +73,11 @@ class RealtimeDatabaseSync(
                 if (_status.value != RtdbStatus.ERROR) {
                     _status.value = if (connected) RtdbStatus.CONNECTED else RtdbStatus.OFFLINE
                 }
+                if (connected) {
+                    scope.launch {
+                        runCatching { db.systemDao().markAllSynced() }
+                    }
+                }
             }
 
             override fun onCancelled(error: DatabaseError) {
@@ -80,9 +86,10 @@ class RealtimeDatabaseSync(
             }
         })
 
-        // 1. Settings
+        // 1. Settings (preserve device-local darkTheme and languageCode)
         listenNode(root.child("settings")) { snap ->
             snap.child("default_shop").takeIf { it.exists() }?.let { s ->
+                val local = db.shopSettingsDao().getSettings()
                 db.shopSettingsDao().upsert(
                     ShopSettingsEntity(
                         shopId = s.str("shopId", "default_shop"),
@@ -95,6 +102,8 @@ class RealtimeDatabaseSync(
                         deliveryCharge = s.dbl("deliveryCharge", 30.0),
                         deliveryCharge2Km = s.dbl("deliveryCharge2Km", s.dbl("deliveryCharge", 30.0)),
                         deliveryCharge3Km = s.dbl("deliveryCharge3Km", 50.0),
+                        storeLat = s.dbl("storeLat", 0.0),
+                        storeLng = s.dbl("storeLng", 0.0),
                         minOrderQty = s.int("minOrderQty", 1),
                         openingHours = s.str("openingHours", "8:00 AM - 10:00 PM"),
                         defaultDepositAmount = s.dbl("defaultDepositAmount", 1400.0),
@@ -104,23 +113,22 @@ class RealtimeDatabaseSync(
                         printerName = s.str("printerName", ""),
                         printerAddress = s.str("printerAddress", ""),
                         offerBannerText = s.str("offerBannerText", ""),
-                        darkTheme = s.bool("darkTheme", false),
-                        languageCode = s.str("languageCode", "bn"),
+                        darkTheme = local?.darkTheme ?: s.bool("darkTheme", false),
+                        languageCode = local?.languageCode ?: s.str("languageCode", "bn"),
                         updatedAt = s.lng("updatedAt", System.currentTimeMillis()),
                     )
                 )
             }
         }
 
-        // 2. Users (admin, staff, customers) — reconcile remote deletions, never deleting root admin
-        listenNode(root.child("users")) { snap ->
-            val remoteIds = mutableSetOf<String>()
-            snap.children.forEach { c ->
+        // 2. Users (admin, staff, customers) — ChildEventListener never wipes unsynced local rows
+        listenChildren(
+            ref = root.child("users"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 val phone = c.str("phone")
                 val hash = c.str("passwordHash")
                 if (id.isNotBlank() && phone.isNotBlank() && hash.isNotBlank()) {
-                    remoteIds.add(id)
                     db.appUserDao().upsert(
                         AppUserEntity(
                             id = id,
@@ -136,24 +144,19 @@ class RealtimeDatabaseSync(
                         )
                     )
                 }
-            }
-            if (snap.exists()) {
-                db.appUserDao().getAll().forEach { local ->
-                    if (local.id != "user_owner_1" && local.id !in remoteIds) {
-                        db.appUserDao().deleteById(local.id)
-                    }
-                }
-            }
-        }
+            },
+            onRemove = { id ->
+                if (id != "user_owner_1") db.appUserDao().deleteById(id)
+            },
+        )
 
-        // 3. Brands — reconcile remote deletions
-        listenNode(root.child("brands")) { snap ->
-            val remoteIds = mutableSetOf<String>()
-            snap.children.forEach { c ->
+        // 3. Brands
+        listenChildren(
+            ref = root.child("brands"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 val name = c.str("name")
                 if (id.isNotBlank() && name.isNotBlank()) {
-                    remoteIds.add(id)
                     db.brandDao().upsert(
                         BrandEntity(
                             id = id,
@@ -164,19 +167,16 @@ class RealtimeDatabaseSync(
                         )
                     )
                 }
-            }
-            db.brandDao().getAll().forEach { local ->
-                if (local.id !in remoteIds) db.brandDao().deleteById(local.id)
-            }
-        }
+            },
+            onRemove = { id -> db.brandDao().deleteById(id) },
+        )
 
-        // 4. Products — reconcile remote deletions
-        listenNode(root.child("products")) { snap ->
-            val remoteIds = mutableSetOf<String>()
-            snap.children.forEach { c ->
+        // 4. Products
+        listenChildren(
+            ref = root.child("products"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 if (id.isNotBlank()) {
-                    remoteIds.add(id)
                     db.productDao().upsert(
                         ProductEntity(
                             id = id,
@@ -186,6 +186,7 @@ class RealtimeDatabaseSync(
                             weightKg = c.int("weightKg", 12),
                             purchasePrice = c.dbl("purchasePrice"),
                             sellingPrice = c.dbl("sellingPrice"),
+                            newCylinderPrice = c.dbl("newCylinderPrice"),
                             filledStock = c.int("filledStock"),
                             emptyStock = c.int("emptyStock"),
                             damagedStock = c.int("damagedStock"),
@@ -201,15 +202,14 @@ class RealtimeDatabaseSync(
                         )
                     )
                 }
-            }
-            db.productDao().getAll().forEach { local ->
-                if (local.id !in remoteIds) db.productDao().deleteById(local.id)
-            }
-        }
+            },
+            onRemove = { id -> db.productDao().deleteById(id) },
+        )
 
         // 5. Stock Movements
-        listenNode(root.child("stockMovements")) { snap ->
-            snap.children.forEach { c ->
+        listenChildren(
+            ref = root.child("stockMovements"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 if (id.isNotBlank()) {
                     db.stockMovementDao().insert(
@@ -231,16 +231,15 @@ class RealtimeDatabaseSync(
                         )
                     )
                 }
-            }
-        }
+            },
+        )
 
-        // 6. Suppliers — reconcile remote deletions
-        listenNode(root.child("suppliers")) { snap ->
-            val remoteIds = mutableSetOf<String>()
-            snap.children.forEach { c ->
+        // 6. Suppliers
+        listenChildren(
+            ref = root.child("suppliers"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 if (id.isNotBlank()) {
-                    remoteIds.add(id)
                     db.supplierDao().upsert(
                         SupplierEntity(
                             id = id,
@@ -256,15 +255,14 @@ class RealtimeDatabaseSync(
                         )
                     )
                 }
-            }
-            db.supplierDao().getAll().forEach { local ->
-                if (local.id !in remoteIds) db.supplierDao().deleteById(local.id)
-            }
-        }
+            },
+            onRemove = { id -> db.supplierDao().deleteById(id) },
+        )
 
         // 7. Purchases
-        listenNode(root.child("purchases")) { snap ->
-            snap.children.forEach { c ->
+        listenChildren(
+            ref = root.child("purchases"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 if (id.isNotBlank()) {
                     db.purchaseDao().insert(
@@ -290,16 +288,15 @@ class RealtimeDatabaseSync(
                         )
                     )
                 }
-            }
-        }
+            },
+        )
 
-        // 8. Customers — reconcile remote deletions
-        listenNode(root.child("customers")) { snap ->
-            val remoteIds = mutableSetOf<String>()
-            snap.children.forEach { c ->
+        // 8. Customers
+        listenChildren(
+            ref = root.child("customers"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 if (id.isNotBlank()) {
-                    remoteIds.add(id)
                     db.customerDao().upsert(
                         CustomerEntity(
                             id = id,
@@ -315,19 +312,16 @@ class RealtimeDatabaseSync(
                         )
                     )
                 }
-            }
-            db.customerDao().getAll().forEach { local ->
-                if (local.id !in remoteIds) db.customerDao().deleteById(local.id)
-            }
-        }
+            },
+            onRemove = { id -> db.customerDao().deleteById(id) },
+        )
 
-        // 9. Customer Addresses — reconcile remote deletions
-        listenNode(root.child("customerAddresses")) { snap ->
-            val remoteIds = mutableSetOf<String>()
-            snap.children.forEach { c ->
+        // 9. Customer Addresses
+        listenChildren(
+            ref = root.child("customerAddresses"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 if (id.isNotBlank()) {
-                    remoteIds.add(id)
                     db.customerAddressDao().upsert(
                         CustomerAddressEntity(
                             id = id,
@@ -342,15 +336,14 @@ class RealtimeDatabaseSync(
                         )
                     )
                 }
-            }
-            db.customerAddressDao().getAll().forEach { local ->
-                if (local.id !in remoteIds) db.customerAddressDao().deleteById(local.id)
-            }
-        }
+            },
+            onRemove = { id -> db.customerAddressDao().deleteById(id) },
+        )
 
         // 10. Sales
-        listenNode(root.child("sales")) { snap ->
-            snap.children.forEach { c ->
+        listenChildren(
+            ref = root.child("sales"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 if (id.isNotBlank()) {
                     db.saleDao().insert(
@@ -381,17 +374,16 @@ class RealtimeDatabaseSync(
                         )
                     )
                 }
-            }
-        }
+            },
+        )
 
-        // 11. Online Orders (upsert to avoid ABORT conflicts + reconcile remote deletions)
-        listenNode(root.child("onlineOrders")) { snap ->
-            val remoteIds = mutableSetOf<String>()
-            snap.children.forEach { c ->
+        // 11. Online Orders
+        listenChildren(
+            ref = root.child("onlineOrders"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 val reqId = c.str("clientRequestId", id)
                 if (id.isNotBlank()) {
-                    remoteIds.add(id)
                     val entity = OnlineOrderEntity(
                         id = id,
                         orderNumber = c.str("orderNumber"),
@@ -410,6 +402,7 @@ class RealtimeDatabaseSync(
                         isNewCylinderOrder = c.bool("isNewCylinderOrder", false),
                         depositAmount = c.dbl("depositAmount"),
                         deliveryOption = c.str("deliveryOption", DeliveryOptions.HOME_2KM),
+                        distanceKm = c.dbl("distanceKm", -1.0),
                         deliveryCharge = c.dbl("deliveryCharge"),
                         discount = c.dbl("discount"),
                         subtotal = c.dbl("subtotal"),
@@ -436,101 +429,106 @@ class RealtimeDatabaseSync(
                         else if (entity.updatedAt >= existing.updatedAt) db.onlineOrderDao().updateOrder(entity)
                     }
                 }
-            }
-            db.onlineOrderDao().getAllOrders().forEach { local ->
-                if (local.id !in remoteIds) {
-                    db.onlineOrderDao().deleteItemsByOrderId(local.id)
-                    db.onlineOrderDao().deleteById(local.id)
-                }
-            }
-        }
+            },
+            onRemove = { id ->
+                db.onlineOrderDao().deleteItemsByOrderId(id)
+                db.onlineOrderDao().deleteById(id)
+            },
+        )
 
-        // 12. Order Items — reconcile remote deletions
-        listenNode(root.child("orderItems")) { snap ->
-            val remoteIds = mutableSetOf<String>()
-            val items = snap.children.mapNotNull { c ->
+        // 12. Order Items
+        listenChildren(
+            ref = root.child("orderItems"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
-                if (id.isBlank()) null else {
-                    remoteIds.add(id)
-                    OrderItemEntity(
-                        id = id,
-                        orderId = c.str("orderId"),
-                        productId = c.str("productId"),
-                        brandName = c.str("brandName"),
-                        productName = c.str("productName"),
-                        weightKg = c.int("weightKg", 12),
-                        qty = c.int("qty", 1),
-                        unitPrice = c.dbl("unitPrice"),
-                        unitCost = c.dbl("unitCost"),
-                        lineTotal = c.dbl("lineTotal"),
-                        isNewCylinder = c.bool("isNewCylinder", false),
-                        depositPerUnit = c.dbl("depositPerUnit"),
+                if (id.isNotBlank()) {
+                    db.onlineOrderDao().insertItems(
+                        listOf(
+                            OrderItemEntity(
+                                id = id,
+                                orderId = c.str("orderId"),
+                                productId = c.str("productId"),
+                                brandName = c.str("brandName"),
+                                productName = c.str("productName"),
+                                weightKg = c.int("weightKg", 12),
+                                qty = c.int("qty", 1),
+                                unitPrice = c.dbl("unitPrice"),
+                                unitCost = c.dbl("unitCost"),
+                                lineTotal = c.dbl("lineTotal"),
+                                isNewCylinder = c.bool("isNewCylinder", false),
+                                depositPerUnit = c.dbl("depositPerUnit"),
+                            )
+                        )
                     )
                 }
-            }
-            if (items.isNotEmpty()) db.onlineOrderDao().insertItems(items)
-            db.onlineOrderDao().getAllItems().forEach { local ->
-                if (local.id !in remoteIds) db.onlineOrderDao().deleteItemById(local.id)
-            }
-        }
+            },
+            onRemove = { id -> db.onlineOrderDao().deleteItemById(id) },
+        )
 
         // 13. Cylinder Ledger, Deposits, Expenses, Dues, Cash, Notifications, Audit
-        listenNode(root.child("customerCylinderLedger")) { snap ->
-            snap.children.forEach { c ->
+        listenChildren(
+            ref = root.child("customerCylinderLedger"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 if (id.isNotBlank()) db.financeDao().insertCylinderLedger(
                     CylinderLedgerEntity(id, c.str("customerId"), c.str("customerName"), c.str("referenceId"), c.str("movementType"), c.int("qtyChange"), c.int("balanceAfter"), c.str("note"), c.lng("createdAt", System.currentTimeMillis()))
                 )
-            }
-        }
-        listenNode(root.child("deposits")) { snap ->
-            snap.children.forEach { c ->
+            },
+        )
+        listenChildren(
+            ref = root.child("deposits"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 if (id.isNotBlank()) db.financeDao().insertDeposit(
                     DepositEntity(id, c.str("customerId"), c.str("customerName"), c.str("referenceId"), c.str("type"), c.dbl("amount"), c.int("cylinderQty"), c.str("note"), c.str("createdBy"), c.lng("createdAt", System.currentTimeMillis()))
                 )
-            }
-        }
-        listenNode(root.child("expenses")) { snap ->
-            snap.children.forEach { c ->
+            },
+        )
+        listenChildren(
+            ref = root.child("expenses"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 if (id.isNotBlank()) db.financeDao().insertExpense(
                     ExpenseEntity(id, c.str("category"), c.dbl("amount"), c.str("description"), c.str("paymentMethod", "CASH"), c.str("createdBy"), c.lng("expenseDate", System.currentTimeMillis()), c.lng("createdAt", System.currentTimeMillis()))
                 )
-            }
-        }
-        listenNode(root.child("dueCollections")) { snap ->
-            snap.children.forEach { c ->
+            },
+        )
+        listenChildren(
+            ref = root.child("dueCollections"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 if (id.isNotBlank()) db.financeDao().insertDueCollection(
                     DueCollectionEntity(id, c.str("partyType"), c.str("partyId"), c.str("partyName"), c.dbl("amount"), c.str("paymentMethod", "CASH"), c.str("note"), c.str("createdBy"), c.lng("createdAt", System.currentTimeMillis()))
                 )
-            }
-        }
-        listenNode(root.child("cashTransactions")) { snap ->
-            snap.children.forEach { c ->
+            },
+        )
+        listenChildren(
+            ref = root.child("cashTransactions"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 if (id.isNotBlank()) db.financeDao().insertCashTransaction(
                     CashTransactionEntity(id, c.str("type"), c.str("direction"), c.dbl("amount"), c.str("referenceId"), c.str("description"), c.str("createdBy"), c.lng("createdAt", System.currentTimeMillis()))
                 )
-            }
-        }
-        listenNode(root.child("notifications")) { snap ->
-            snap.children.forEach { c ->
+            },
+        )
+        listenChildren(
+            ref = root.child("notifications"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 if (id.isNotBlank()) db.systemDao().insertNotification(
                     AppNotificationEntity(id, c.str("targetRole"), c.str("targetUserId"), c.str("title"), c.str("message"), c.str("type"), c.str("relatedId"), c.bool("isRead", false), c.lng("createdAt", System.currentTimeMillis()))
                 )
-            }
-        }
-        listenNode(root.child("auditLogs")) { snap ->
-            snap.children.forEach { c ->
+            },
+        )
+        listenChildren(
+            ref = root.child("auditLogs"),
+            onUpsert = { c ->
                 val id = c.str("id", c.key ?: "")
                 if (id.isNotBlank()) db.systemDao().insertAuditLog(
                     AuditLogEntity(id, c.str("actorId"), c.str("actorName"), c.str("actorRole"), c.str("action"), c.str("targetType"), c.str("targetId"), c.str("details"), c.lng("createdAt", System.currentTimeMillis()))
                 )
-            }
-        }
+            },
+        )
     }
 
     private fun listenNode(ref: DatabaseReference, onSnap: suspend (DataSnapshot) -> Unit) {
@@ -548,7 +546,56 @@ class RealtimeDatabaseSync(
 
             override fun onCancelled(error: DatabaseError) {
                 Log.w(TAG, "RTDB listener cancelled (${ref.key}): ${error.message}")
-                _lastSyncError.value = error.message
+                _lastSyncError.value = "${ref.key}: ${error.message}"
+                _status.value = RtdbStatus.ERROR
+            }
+        })
+    }
+
+    private fun listenChildren(
+        ref: DatabaseReference,
+        onUpsert: suspend (DataSnapshot) -> Unit,
+        onRemove: (suspend (String) -> Unit)? = null,
+    ) {
+        ref.addChildEventListener(object : ChildEventListener {
+            override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                scope.launch {
+                    runCatching { onUpsert(snapshot) }
+                        .onSuccess {
+                            _lastSyncAt.value = System.currentTimeMillis()
+                            _lastSyncError.value = null
+                        }
+                        .onFailure { Log.w(TAG, "Child add merge error (${ref.key}/${snapshot.key}): ${it.message}") }
+                }
+            }
+
+            override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {
+                scope.launch {
+                    runCatching { onUpsert(snapshot) }
+                        .onSuccess {
+                            _lastSyncAt.value = System.currentTimeMillis()
+                            _lastSyncError.value = null
+                        }
+                        .onFailure { Log.w(TAG, "Child change merge error (${ref.key}/${snapshot.key}): ${it.message}") }
+                }
+            }
+
+            override fun onChildRemoved(snapshot: DataSnapshot) {
+                val id = snapshot.key ?: return
+                if (onRemove != null) {
+                    scope.launch {
+                        runCatching { onRemove(id) }
+                            .onSuccess { _lastSyncAt.value = System.currentTimeMillis() }
+                            .onFailure { Log.w(TAG, "Child remove error (${ref.key}/$id): ${it.message}") }
+                    }
+                }
+            }
+
+            override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
+
+            override fun onCancelled(error: DatabaseError) {
+                Log.w(TAG, "RTDB child listener cancelled (${ref.key}): ${error.message}")
+                _lastSyncError.value = "${ref.key}: ${error.message}"
                 _status.value = RtdbStatus.ERROR
             }
         })
@@ -566,12 +613,19 @@ class RealtimeDatabaseSync(
             }
             .addOnFailureListener { e ->
                 Log.w(TAG, "Push failed ($node/$id): ${e.message}")
-                _lastSyncError.value = e.message
+                _lastSyncError.value = "Write failed ($node): ${e.message}"
+                if (e.message?.contains("permission", ignoreCase = true) == true) {
+                    _status.value = RtdbStatus.ERROR
+                }
             }
     }
 
     private fun remove(node: String, id: String) {
         rootRef?.child(node)?.child(id)?.removeValue()
+            ?.addOnFailureListener { e ->
+                Log.w(TAG, "Remove failed ($node/$id): ${e.message}")
+                _lastSyncError.value = "Delete failed ($node): ${e.message}"
+            }
     }
 
     fun pushSettings(s: ShopSettingsEntity) = push(
@@ -581,12 +635,12 @@ class RealtimeDatabaseSync(
             "address" to s.address, "phone" to s.phone, "supportPhone" to s.supportPhone,
             "serviceAreasCsv" to s.serviceAreasCsv, "deliveryCharge" to s.deliveryCharge,
             "deliveryCharge2Km" to s.deliveryCharge2Km, "deliveryCharge3Km" to s.deliveryCharge3Km,
+            "storeLat" to s.storeLat, "storeLng" to s.storeLng,
             "minOrderQty" to s.minOrderQty, "openingHours" to s.openingHours,
             "defaultDepositAmount" to s.defaultDepositAmount, "cancellationPolicy" to s.cancellationPolicy,
             "invoicePrefix" to s.invoicePrefix, "printerWidthMm" to s.printerWidthMm,
             "printerName" to s.printerName, "printerAddress" to s.printerAddress,
-            "offerBannerText" to s.offerBannerText, "darkTheme" to s.darkTheme,
-            "languageCode" to s.languageCode, "updatedAt" to s.updatedAt,
+            "offerBannerText" to s.offerBannerText, "updatedAt" to s.updatedAt,
         )
     )
 
@@ -610,7 +664,8 @@ class RealtimeDatabaseSync(
         "products", p.id,
         mapOf(
             "id" to p.id, "brandId" to p.brandId, "brandName" to p.brandName, "name" to p.name,
-            "weightKg" to p.weightKg, "purchasePrice" to p.purchasePrice, "sellingPrice" to p.sellingPrice,
+            "weightKg" to p.weightKg, "purchasePrice" to p.purchasePrice,
+            "sellingPrice" to p.sellingPrice, "newCylinderPrice" to p.newCylinderPrice,
             "filledStock" to p.filledStock, "emptyStock" to p.emptyStock, "damagedStock" to p.damagedStock,
             "reservedStock" to p.reservedStock, "customerHeldStock" to p.customerHeldStock,
             "lowStockAlert" to p.lowStockAlert, "imageUrl" to p.imageUrl, "localImageKey" to p.localImageKey,
@@ -618,6 +673,8 @@ class RealtimeDatabaseSync(
             "createdAt" to p.createdAt, "updatedAt" to p.updatedAt,
         )
     )
+
+    fun deleteProduct(id: String) = remove("products", id)
 
     fun pushStockMovement(m: StockMovementEntity) = push(
         "stockMovements", m.id,
@@ -696,7 +753,7 @@ class RealtimeDatabaseSync(
             "actualEmptyReceived" to o.actualEmptyReceived, "missingEmptyQuantity" to o.missingEmptyQuantity,
             "emptyReturnBreakdown" to o.emptyReturnBreakdown, "isNewCylinderOrder" to o.isNewCylinderOrder,
             "depositAmount" to o.depositAmount, "deliveryOption" to o.deliveryOption,
-            "deliveryCharge" to o.deliveryCharge, "discount" to o.discount,
+            "distanceKm" to o.distanceKm, "deliveryCharge" to o.deliveryCharge, "discount" to o.discount,
             "subtotal" to o.subtotal, "totalAmount" to o.totalAmount, "codAmount" to o.codAmount,
             "codCollected" to o.codCollected, "codVerified" to o.codVerified, "paymentMethod" to o.paymentMethod,
             "paymentStatus" to o.paymentStatus, "orderStatus" to o.orderStatus, "deliveryResult" to o.deliveryResult,
@@ -780,60 +837,14 @@ class RealtimeDatabaseSync(
         )
     )
 
-    suspend fun pushAllLocalSnapshot() {
-        db.shopSettingsDao().getSettings()?.let(::pushSettings)
-        db.appUserDao().getAll().forEach(::pushUser)
-        db.brandDao().getAll().forEach(::pushBrand)
-        db.productDao().getAll().forEach(::pushProduct)
-        db.supplierDao().getAll().forEach(::pushSupplier)
-        db.purchaseDao().getAll().forEach(::pushPurchase)
-        db.customerDao().getAll().forEach(::pushCustomer)
-        db.customerAddressDao().getAll().forEach(::pushAddress)
-        db.saleDao().getAll().forEach(::pushSale)
-        db.onlineOrderDao().getAllOrders().forEach(::pushOrder)
-        db.onlineOrderDao().getAllItems().forEach(::pushOrderItem)
-        db.stockMovementDao().getAll().forEach(::pushStockMovement)
-        db.financeDao().getAllCylinderLedger().forEach(::pushCylinderLedger)
-        db.financeDao().getAllDeposits().forEach(::pushDeposit)
-        db.financeDao().getAllExpenses().forEach(::pushExpense)
-        db.financeDao().getAllDueCollections().forEach(::pushDueCollection)
-        db.financeDao().getAllCashTransactions().forEach(::pushCashTx)
-        db.systemDao().getAllNotifications().forEach(::pushNotification)
-        db.systemDao().getAllAuditLogs().forEach(::pushAudit)
-    }
-
     /**
-     * Pushes default shop settings and root admin user ONLY if they do not exist in RTDB yet,
-     * so live remote edits are never overwritten on app launch.
+     * Brings Firebase RTDB online and ensures real-time listeners & keepSynced are active
+     * without ever auto-seeding or overwriting remote database records.
      */
-    fun ensureDefaultsInCloud(settings: ShopSettingsEntity, adminUser: AppUserEntity) {
-        val root = rootRef ?: return
-        root.child("settings").child(settings.shopId).get().addOnSuccessListener { snap ->
-            if (!snap.exists()) {
-                pushSettings(settings)
-            }
-        }
-        root.child("users").child(adminUser.id).get().addOnSuccessListener { snap ->
-            if (!snap.exists()) {
-                pushUser(adminUser)
-            }
-        }
-    }
-
-    /**
-     * Safely removes ONLY the exact hardcoded starter demo IDs from Firebase RTDB.
-     * Never touches user_owner_1 (admin) or any user-created records.
-     */
-    fun removeKnownDemoData() {
-        listOf("user_delivery_1", "user_sales_1", "cust_1").forEach { remove("users", it) }
-        remove("customers", "cust_1")
-        remove("customerAddresses", "addr_1")
-        remove("suppliers", "sup_1")
-        listOf("br_bashundhara", "br_omera", "br_jamuna", "br_fresh", "br_totalgaz").forEach { remove("brands", it) }
-        listOf(
-            "prd_bash_12", "prd_omera_12", "prd_jamuna_12", "prd_fresh_12",
-            "prd_total_12", "prd_bash_5", "prd_omera_35",
-        ).forEach { remove("products", it) }
+    fun refreshOnline() {
+        runCatching { firebaseDb?.goOnline() }
+        runCatching { rootRef?.keepSynced(true) }
+        startRealtimeListeners()
     }
 
     // Safe Firebase snapshot primitive extractors (avoids Long/Double/Int cast crashes)
