@@ -1,0 +1,6 @@
+{
+  "name": "Gas Manager BD",
+  "description": "LPG gas cylinder retail business management and customer online ordering system for Bangladesh with COD checkout, automatic empty cylinder return tracking, inventory, accounting, and delivery operations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,30 @@
+{
+  "project_info": {
+    "project_number": "777629411962",
+    "firebase_url": "https://spr-it-zone-default-rtdb.firebaseio.com",
+    "project_id": "spr-it-zone",
+    "storage_bucket": "spr-it-zone.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:777629411962:android:7e5d48d4cdd4a045f669c3",
+        "android_client_info": {
+          "package_name": "com.gas.bd"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDlOQZsp5L4G-nzQlf510s2q_VwA7TtX_I"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
