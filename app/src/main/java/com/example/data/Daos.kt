@@ -107,6 +107,9 @@ interface StockMovementDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(movement: StockMovementEntity)
+
+    @Query("DELETE FROM stock_movements WHERE id = :id")
+    suspend fun deleteById(id: String)
 }
 
 @Dao
@@ -138,8 +141,14 @@ interface PurchaseDao {
     @Query("SELECT * FROM purchases ORDER BY createdAt DESC")
     suspend fun getAll(): List<PurchaseEntity>
 
+    @Query("SELECT * FROM purchases WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): PurchaseEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(purchase: PurchaseEntity)
+
+    @Query("DELETE FROM purchases WHERE id = :id")
+    suspend fun deleteById(id: String)
 }
 
 @Dao
@@ -189,8 +198,14 @@ interface SaleDao {
     @Query("SELECT * FROM sales ORDER BY createdAt DESC")
     suspend fun getAll(): List<SaleEntity>
 
+    @Query("SELECT * FROM sales WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): SaleEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(sale: SaleEntity)
+
+    @Query("DELETE FROM sales WHERE id = :id")
+    suspend fun deleteById(id: String)
 }
 
 @Dao
@@ -290,6 +305,24 @@ interface FinanceDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertCashTransaction(tx: CashTransactionEntity)
+
+    @Query("DELETE FROM customer_cylinder_ledger WHERE id = :id")
+    suspend fun deleteCylinderLedgerById(id: String)
+
+    @Query("DELETE FROM deposits WHERE id = :id")
+    suspend fun deleteDepositById(id: String)
+
+    @Query("DELETE FROM expenses WHERE id = :id")
+    suspend fun deleteExpenseById(id: String)
+
+    @Query("DELETE FROM due_collections WHERE id = :id")
+    suspend fun deleteDueCollectionById(id: String)
+
+    @Query("DELETE FROM cash_transactions WHERE id = :id")
+    suspend fun deleteCashTransactionById(id: String)
+
+    @Query("DELETE FROM cash_transactions WHERE referenceId = :referenceId")
+    suspend fun deleteCashByReferenceId(referenceId: String)
 }
 
 @Dao
@@ -326,4 +359,10 @@ interface SystemDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAuditLog(log: AuditLogEntity)
+
+    @Query("DELETE FROM notifications WHERE id = :id")
+    suspend fun deleteNotificationById(id: String)
+
+    @Query("DELETE FROM audit_logs WHERE id = :id")
+    suspend fun deleteAuditLogById(id: String)
 }

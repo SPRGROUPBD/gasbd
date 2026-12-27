@@ -1,14 +1,14 @@
 package com.example.data
 
 import android.util.Log
+import com.example.core.NetworkMonitor
+import com.example.core.normalizePhoneOrId
 import com.google.firebase.database.ChildEventListener
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ValueEventListener
-import com.example.core.NetworkMonitor
-import com.example.core.normalizePhoneOrId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,10 +22,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
@@ -48,6 +51,8 @@ class RealtimeDatabaseSync(
         const val ROOT_FOLDER = "Gas Manager BD"
         const val DATABASE_URL = "https://spr-it-zone-default-rtdb.firebaseio.com"
         private const val TAG = "GasRtdbSync"
+        private const val TOMBSTONE_TTL_MS = 15_000L
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -68,10 +73,15 @@ class RealtimeDatabaseSync(
     @Volatile private var lastPullAttemptAt = 0L
     @Volatile private var networkMonitor: NetworkMonitor? = null
 
+    // Tracks recent local deletes/writes so stale SDK events or in-flight pulls do not resurrect deleted rows
+    private val recentlyDeleted = ConcurrentHashMap<String, Long>()
+    private val recentlyWritten = ConcurrentHashMap<String, Long>()
+
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
             .build()
     }
 
@@ -96,6 +106,36 @@ class RealtimeDatabaseSync(
     private val rootRef: DatabaseReference? = firebaseDb?.getReference(ROOT_FOLDER)
     private var listenersStarted = false
 
+    private fun markDeleted(node: String, id: String) {
+        val key = "$node/$id"
+        recentlyDeleted[key] = System.currentTimeMillis()
+        recentlyWritten.remove(key)
+    }
+
+    private fun markWritten(node: String, id: String) {
+        val key = "$node/$id"
+        recentlyWritten[key] = System.currentTimeMillis()
+        recentlyDeleted.remove(key)
+    }
+
+    private fun isRecentlyDeleted(node: String, id: String): Boolean {
+        val ts = recentlyDeleted["$node/$id"] ?: return false
+        if (System.currentTimeMillis() - ts > TOMBSTONE_TTL_MS) {
+            recentlyDeleted.remove("$node/$id")
+            return false
+        }
+        return true
+    }
+
+    private fun isRecentlyWritten(node: String, id: String): Boolean {
+        val ts = recentlyWritten["$node/$id"] ?: return false
+        if (System.currentTimeMillis() - ts > TOMBSTONE_TTL_MS) {
+            recentlyWritten.remove("$node/$id")
+            return false
+        }
+        return true
+    }
+
     fun startRealtimeListeners() {
         if (listenersStarted) return
         val database = firebaseDb ?: return
@@ -103,7 +143,6 @@ class RealtimeDatabaseSync(
         listenersStarted = true
         runCatching { root.keepSynced(true) }
 
-        // Monitor live connection state
         database.getReference(".info/connected").addValueEventListener(object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val connected = snapshot.getValue(Boolean::class.java) == true
@@ -140,11 +179,12 @@ class RealtimeDatabaseSync(
             }
         }
 
-        // 2. Users (admin, staff, customers) — ChildEventListener never wipes unsynced local rows
+        // 2. Users
         listenChildren(
+            node = "users",
             ref = root.child("users"),
             onUpsert = { c ->
-                c.toUserEntity()?.let { db.appUserDao().upsert(it) }
+                c.toUserEntity()?.let { if (!isRecentlyDeleted("users", it.id)) db.appUserDao().upsert(it) }
             },
             onRemove = { id ->
                 if (id != "user_owner_1") db.appUserDao().deleteById(id)
@@ -153,252 +193,95 @@ class RealtimeDatabaseSync(
 
         // 3. Brands
         listenChildren(
+            node = "brands",
             ref = root.child("brands"),
             onUpsert = { c ->
-                c.toBrandEntity()?.let { db.brandDao().upsert(it) }
+                c.toBrandEntity()?.let { if (!isRecentlyDeleted("brands", it.id)) db.brandDao().upsert(it) }
             },
             onRemove = { id -> db.brandDao().deleteById(id) },
         )
 
         // 4. Products
         listenChildren(
+            node = "products",
             ref = root.child("products"),
             onUpsert = { c ->
-                c.toProductEntity()?.let { db.productDao().upsert(it) }
+                c.toProductEntity()?.let { if (!isRecentlyDeleted("products", it.id)) db.productDao().upsert(it) }
             },
             onRemove = { id -> db.productDao().deleteById(id) },
         )
 
         // 5. Stock Movements
         listenChildren(
+            node = "stockMovements",
             ref = root.child("stockMovements"),
             onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) {
-                    db.stockMovementDao().insert(
-                        StockMovementEntity(
-                            id = id,
-                            productId = c.str("productId"),
-                            productName = c.str("productName"),
-                            brandName = c.str("brandName"),
-                            weightKg = c.int("weightKg", 12),
-                            movementType = c.str("movementType"),
-                            bucket = c.str("bucket"),
-                            delta = c.int("delta"),
-                            balanceAfter = c.int("balanceAfter"),
-                            sourceType = c.str("sourceType"),
-                            sourceId = c.str("sourceId"),
-                            note = c.str("note"),
-                            createdBy = c.str("createdBy"),
-                            createdAt = c.lng("createdAt", System.currentTimeMillis()),
-                        )
-                    )
-                }
+                c.toStockMovementEntity()?.let { if (!isRecentlyDeleted("stockMovements", it.id)) db.stockMovementDao().insert(it) }
             },
+            onRemove = { id -> db.stockMovementDao().deleteById(id) },
         )
 
         // 6. Suppliers
         listenChildren(
+            node = "suppliers",
             ref = root.child("suppliers"),
             onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) {
-                    db.supplierDao().upsert(
-                        SupplierEntity(
-                            id = id,
-                            name = c.str("name"),
-                            company = c.str("company"),
-                            phone = c.str("phone"),
-                            address = c.str("address"),
-                            openingBalance = c.dbl("openingBalance"),
-                            totalPurchase = c.dbl("totalPurchase"),
-                            totalPaid = c.dbl("totalPaid"),
-                            currentDue = c.dbl("currentDue"),
-                            createdAt = c.lng("createdAt", System.currentTimeMillis()),
-                        )
-                    )
-                }
+                c.toSupplierEntity()?.let { if (!isRecentlyDeleted("suppliers", it.id)) db.supplierDao().upsert(it) }
             },
             onRemove = { id -> db.supplierDao().deleteById(id) },
         )
 
         // 7. Purchases
         listenChildren(
+            node = "purchases",
             ref = root.child("purchases"),
             onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) {
-                    db.purchaseDao().insert(
-                        PurchaseEntity(
-                            id = id,
-                            invoiceNumber = c.str("invoiceNumber"),
-                            supplierId = c.str("supplierId"),
-                            supplierName = c.str("supplierName"),
-                            productId = c.str("productId"),
-                            brandName = c.str("brandName"),
-                            weightKg = c.int("weightKg", 12),
-                            filledQty = c.int("filledQty"),
-                            emptyQty = c.int("emptyQty"),
-                            purchaseRate = c.dbl("purchaseRate"),
-                            transportCost = c.dbl("transportCost"),
-                            otherCharges = c.dbl("otherCharges"),
-                            totalAmount = c.dbl("totalAmount"),
-                            paidAmount = c.dbl("paidAmount"),
-                            dueAmount = c.dbl("dueAmount"),
-                            purchaseDate = c.lng("purchaseDate", System.currentTimeMillis()),
-                            createdBy = c.str("createdBy"),
-                            createdAt = c.lng("createdAt", System.currentTimeMillis()),
-                        )
-                    )
-                }
+                c.toPurchaseEntity()?.let { if (!isRecentlyDeleted("purchases", it.id)) db.purchaseDao().insert(it) }
             },
+            onRemove = { id -> db.purchaseDao().deleteById(id) },
         )
 
         // 8. Customers
         listenChildren(
+            node = "customers",
             ref = root.child("customers"),
             onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) {
-                    db.customerDao().upsert(
-                        CustomerEntity(
-                            id = id,
-                            name = c.str("name"),
-                            phone = c.str("phone"),
-                            address = c.str("address"),
-                            floor = c.str("floor"),
-                            flatSide = c.str("flatSide"),
-                            openingDue = c.dbl("openingDue"),
-                            currentDue = c.dbl("currentDue"),
-                            depositBalance = c.dbl("depositBalance"),
-                            cylindersHeld = c.int("cylindersHeld"),
-                            notes = c.str("notes"),
-                            createdAt = c.lng("createdAt", System.currentTimeMillis()),
-                        )
-                    )
-                }
+                c.toCustomerEntity()?.let { if (!isRecentlyDeleted("customers", it.id)) db.customerDao().upsert(it) }
             },
             onRemove = { id -> db.customerDao().deleteById(id) },
         )
 
         // 9. Customer Addresses
         listenChildren(
+            node = "customerAddresses",
             ref = root.child("customerAddresses"),
             onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) {
-                    db.customerAddressDao().upsert(
-                        CustomerAddressEntity(
-                            id = id,
-                            customerId = c.str("customerId"),
-                            recipientName = c.str("recipientName"),
-                            phone = c.str("phone"),
-                            district = c.str("district"),
-                            area = c.str("area"),
-                            fullAddress = c.str("fullAddress"),
-                            floor = c.str("floor"),
-                            flatSide = c.str("flatSide"),
-                            instructions = c.str("instructions"),
-                            isDefault = c.bool("isDefault", false),
-                        )
-                    )
-                }
+                c.toAddressEntity()?.let { if (!isRecentlyDeleted("customerAddresses", it.id)) db.customerAddressDao().upsert(it) }
             },
             onRemove = { id -> db.customerAddressDao().deleteById(id) },
         )
 
         // 10. Sales
         listenChildren(
+            node = "sales",
             ref = root.child("sales"),
             onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) {
-                    db.saleDao().insert(
-                        SaleEntity(
-                            id = id,
-                            invoiceNumber = c.str("invoiceNumber"),
-                            saleType = c.str("saleType"),
-                            paymentMode = c.str("paymentMode"),
-                            customerId = c.str("customerId").ifBlank { null },
-                            customerName = c.str("customerName"),
-                            customerPhone = c.str("customerPhone"),
-                            customerFloor = c.str("customerFloor"),
-                            customerFlat = c.str("customerFlat"),
-                            productId = c.str("productId"),
-                            productName = c.str("productName"),
-                            brandName = c.str("brandName"),
-                            weightKg = c.int("weightKg", 12),
-                            qty = c.int("qty", 1),
-                            unitPrice = c.dbl("unitPrice"),
-                            unitCost = c.dbl("unitCost"),
-                            emptyReceived = c.int("emptyReceived"),
-                            depositAmount = c.dbl("depositAmount"),
-                            discount = c.dbl("discount"),
-                            deliveryCharge = c.dbl("deliveryCharge"),
-                            totalAmount = c.dbl("totalAmount"),
-                            paidAmount = c.dbl("paidAmount"),
-                            dueAmount = c.dbl("dueAmount"),
-                            createdBy = c.str("createdBy"),
-                            createdAt = c.lng("createdAt", System.currentTimeMillis()),
-                        )
-                    )
-                }
+                c.toSaleEntity()?.let { if (!isRecentlyDeleted("sales", it.id)) db.saleDao().insert(it) }
             },
+            onRemove = { id -> db.saleDao().deleteById(id) },
         )
 
         // 11. Online Orders
         listenChildren(
+            node = "onlineOrders",
             ref = root.child("onlineOrders"),
             onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                val reqId = c.str("clientRequestId", id)
-                if (id.isNotBlank()) {
-                    val entity = OnlineOrderEntity(
-                        id = id,
-                        orderNumber = c.str("orderNumber"),
-                        clientRequestId = reqId,
-                        customerId = c.str("customerId"),
-                        customerName = c.str("customerName"),
-                        phone = c.str("phone"),
-                        district = c.str("district"),
-                        area = c.str("area"),
-                        deliveryAddress = c.str("deliveryAddress"),
-                        customerFloor = c.str("customerFloor"),
-                        customerFlat = c.str("customerFlat"),
-                        deliveryInstructions = c.str("deliveryInstructions"),
-                        expectedEmptyReturn = c.int("expectedEmptyReturn"),
-                        actualEmptyReceived = c.int("actualEmptyReceived"),
-                        missingEmptyQuantity = c.int("missingEmptyQuantity"),
-                        emptyReturnBreakdown = c.str("emptyReturnBreakdown"),
-                        isNewCylinderOrder = c.bool("isNewCylinderOrder", false),
-                        depositAmount = c.dbl("depositAmount"),
-                        deliveryOption = c.str("deliveryOption", DeliveryOptions.HOME_2KM),
-                        distanceKm = c.dbl("distanceKm", -1.0),
-                        deliveryCharge = c.dbl("deliveryCharge"),
-                        discount = c.dbl("discount"),
-                        subtotal = c.dbl("subtotal"),
-                        totalAmount = c.dbl("totalAmount"),
-                        codAmount = c.dbl("codAmount"),
-                        codCollected = c.dbl("codCollected"),
-                        codVerified = c.bool("codVerified", false),
-                        paymentMethod = c.str("paymentMethod", "CASH_ON_DELIVERY"),
-                        paymentStatus = c.str("paymentStatus", PaymentStatuses.UNPAID),
-                        orderStatus = c.str("orderStatus", OrderStatuses.PENDING),
-                        deliveryResult = c.str("deliveryResult"),
-                        deliveryPersonId = c.str("deliveryPersonId"),
-                        deliveryPersonName = c.str("deliveryPersonName"),
-                        deliveryNotes = c.str("deliveryNotes"),
-                        cancelRequested = c.bool("cancelRequested", false),
-                        cancelReason = c.str("cancelReason"),
-                        exceptionReviewed = c.bool("exceptionReviewed", false),
-                        createdAt = c.lng("createdAt", System.currentTimeMillis()),
-                        updatedAt = c.lng("updatedAt", System.currentTimeMillis()),
-                    )
-                    runCatching {
-                        val existing = db.onlineOrderDao().getById(id)
-                        if (existing == null) db.onlineOrderDao().upsertOrder(entity)
-                        else if (entity.updatedAt >= existing.updatedAt) db.onlineOrderDao().updateOrder(entity)
-                    }
+                val entity = c.toOrderEntity() ?: return@listenChildren
+                if (isRecentlyDeleted("onlineOrders", entity.id)) return@listenChildren
+                runCatching {
+                    val existing = db.onlineOrderDao().getById(entity.id)
+                    if (existing == null) db.onlineOrderDao().upsertOrder(entity)
+                    else if (entity.updatedAt >= existing.updatedAt) db.onlineOrderDao().updateOrder(entity)
                 }
             },
             onRemove = { id ->
@@ -409,28 +292,13 @@ class RealtimeDatabaseSync(
 
         // 12. Order Items
         listenChildren(
+            node = "orderItems",
             ref = root.child("orderItems"),
             onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) {
-                    db.onlineOrderDao().insertItems(
-                        listOf(
-                            OrderItemEntity(
-                                id = id,
-                                orderId = c.str("orderId"),
-                                productId = c.str("productId"),
-                                brandName = c.str("brandName"),
-                                productName = c.str("productName"),
-                                weightKg = c.int("weightKg", 12),
-                                qty = c.int("qty", 1),
-                                unitPrice = c.dbl("unitPrice"),
-                                unitCost = c.dbl("unitCost"),
-                                lineTotal = c.dbl("lineTotal"),
-                                isNewCylinder = c.bool("isNewCylinder", false),
-                                depositPerUnit = c.dbl("depositPerUnit"),
-                            )
-                        )
-                    )
+                c.toOrderItemEntity()?.let {
+                    if (!isRecentlyDeleted("orderItems", it.id) && !isRecentlyDeleted("onlineOrders", it.orderId)) {
+                        db.onlineOrderDao().insertItems(listOf(it))
+                    }
                 }
             },
             onRemove = { id -> db.onlineOrderDao().deleteItemById(id) },
@@ -438,67 +306,52 @@ class RealtimeDatabaseSync(
 
         // 13. Cylinder Ledger, Deposits, Expenses, Dues, Cash, Notifications, Audit
         listenChildren(
+            node = "customerCylinderLedger",
             ref = root.child("customerCylinderLedger"),
-            onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) db.financeDao().insertCylinderLedger(
-                    CylinderLedgerEntity(id, c.str("customerId"), c.str("customerName"), c.str("referenceId"), c.str("movementType"), c.int("qtyChange"), c.int("balanceAfter"), c.str("note"), c.lng("createdAt", System.currentTimeMillis()))
-                )
-            },
+            onUpsert = { c -> c.toCylinderLedgerEntity()?.let { db.financeDao().insertCylinderLedger(it) } },
+            onRemove = { id -> db.financeDao().deleteCylinderLedgerById(id) },
         )
         listenChildren(
+            node = "deposits",
             ref = root.child("deposits"),
-            onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) db.financeDao().insertDeposit(
-                    DepositEntity(id, c.str("customerId"), c.str("customerName"), c.str("referenceId"), c.str("type"), c.dbl("amount"), c.int("cylinderQty"), c.str("note"), c.str("createdBy"), c.lng("createdAt", System.currentTimeMillis()))
-                )
-            },
+            onUpsert = { c -> c.toDepositEntity()?.let { db.financeDao().insertDeposit(it) } },
+            onRemove = { id -> db.financeDao().deleteDepositById(id) },
         )
         listenChildren(
+            node = "expenses",
             ref = root.child("expenses"),
             onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) db.financeDao().insertExpense(
-                    ExpenseEntity(id, c.str("category"), c.dbl("amount"), c.str("description"), c.str("paymentMethod", "CASH"), c.str("createdBy"), c.lng("expenseDate", System.currentTimeMillis()), c.lng("createdAt", System.currentTimeMillis()))
-                )
+                c.toExpenseEntity()?.let { if (!isRecentlyDeleted("expenses", it.id)) db.financeDao().insertExpense(it) }
             },
+            onRemove = { id -> db.financeDao().deleteExpenseById(id) },
         )
         listenChildren(
+            node = "dueCollections",
             ref = root.child("dueCollections"),
             onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) db.financeDao().insertDueCollection(
-                    DueCollectionEntity(id, c.str("partyType"), c.str("partyId"), c.str("partyName"), c.dbl("amount"), c.str("paymentMethod", "CASH"), c.str("note"), c.str("createdBy"), c.lng("createdAt", System.currentTimeMillis()))
-                )
+                c.toDueCollectionEntity()?.let { if (!isRecentlyDeleted("dueCollections", it.id)) db.financeDao().insertDueCollection(it) }
             },
+            onRemove = { id -> db.financeDao().deleteDueCollectionById(id) },
         )
         listenChildren(
+            node = "cashTransactions",
             ref = root.child("cashTransactions"),
             onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) db.financeDao().insertCashTransaction(
-                    CashTransactionEntity(id, c.str("type"), c.str("direction"), c.dbl("amount"), c.str("referenceId"), c.str("description"), c.str("createdBy"), c.lng("createdAt", System.currentTimeMillis()))
-                )
+                c.toCashTxEntity()?.let { if (!isRecentlyDeleted("cashTransactions", it.id)) db.financeDao().insertCashTransaction(it) }
             },
+            onRemove = { id -> db.financeDao().deleteCashTransactionById(id) },
         )
         listenChildren(
+            node = "notifications",
             ref = root.child("notifications"),
-            onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) db.systemDao().insertNotification(
-                    AppNotificationEntity(id, c.str("targetRole"), c.str("targetUserId"), c.str("title"), c.str("message"), c.str("type"), c.str("relatedId"), c.bool("isRead", false), c.lng("createdAt", System.currentTimeMillis()))
-                )
-            },
+            onUpsert = { c -> c.toNotificationEntity()?.let { db.systemDao().insertNotification(it) } },
+            onRemove = { id -> db.systemDao().deleteNotificationById(id) },
         )
         listenChildren(
+            node = "auditLogs",
             ref = root.child("auditLogs"),
-            onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) db.systemDao().insertAuditLog(
-                    AuditLogEntity(id, c.str("actorId"), c.str("actorName"), c.str("actorRole"), c.str("action"), c.str("targetType"), c.str("targetId"), c.str("details"), c.lng("createdAt", System.currentTimeMillis()))
-                )
-            },
+            onUpsert = { c -> c.toAuditLogEntity()?.let { db.systemDao().insertAuditLog(it) } },
+            onRemove = { id -> db.systemDao().deleteAuditLogById(id) },
         )
     }
 
@@ -524,30 +377,35 @@ class RealtimeDatabaseSync(
     }
 
     private fun listenChildren(
+        node: String,
         ref: DatabaseReference,
         onUpsert: suspend (DataSnapshot) -> Unit,
         onRemove: (suspend (String) -> Unit)? = null,
     ) {
         ref.addChildEventListener(object : ChildEventListener {
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) {
+                val id = snapshot.key ?: ""
+                if (id.isNotBlank() && isRecentlyDeleted(node, id)) return
                 scope.launch {
                     runCatching { onUpsert(snapshot) }
                         .onSuccess {
                             _lastSyncAt.value = System.currentTimeMillis()
                             _lastSyncError.value = null
                         }
-                        .onFailure { Log.w(TAG, "Child add merge error (${ref.key}/${snapshot.key}): ${it.message}") }
+                        .onFailure { Log.w(TAG, "Child add merge error ($node/${snapshot.key}): ${it.message}") }
                 }
             }
 
             override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) {
+                val id = snapshot.key ?: ""
+                if (id.isNotBlank() && isRecentlyDeleted(node, id)) return
                 scope.launch {
                     runCatching { onUpsert(snapshot) }
                         .onSuccess {
                             _lastSyncAt.value = System.currentTimeMillis()
                             _lastSyncError.value = null
                         }
-                        .onFailure { Log.w(TAG, "Child change merge error (${ref.key}/${snapshot.key}): ${it.message}") }
+                        .onFailure { Log.w(TAG, "Child change merge error ($node/${snapshot.key}): ${it.message}") }
                 }
             }
 
@@ -557,7 +415,7 @@ class RealtimeDatabaseSync(
                     scope.launch {
                         runCatching { onRemove(id) }
                             .onSuccess { _lastSyncAt.value = System.currentTimeMillis() }
-                            .onFailure { Log.w(TAG, "Child remove error (${ref.key}/$id): ${it.message}") }
+                            .onFailure { Log.w(TAG, "Child remove error ($node/$id): ${it.message}") }
                     }
                 }
             }
@@ -565,61 +423,136 @@ class RealtimeDatabaseSync(
             override fun onChildMoved(snapshot: DataSnapshot, previousChildName: String?) = Unit
 
             override fun onCancelled(error: DatabaseError) {
-                Log.w(TAG, "RTDB child listener cancelled (${ref.key}): ${error.message}")
-                _lastSyncError.value = "${ref.key}: ${error.message}"
+                Log.w(TAG, "RTDB child listener cancelled ($node): ${error.message}")
+                _lastSyncError.value = "$node: ${error.message}"
                 _status.value = RtdbStatus.ERROR
             }
         })
     }
 
-    // ---- Push Helpers (always under "Gas Manager BD/{node}/{id}") ----
+    // ---- Push & Delete Helpers (SDK + immediate REST fallback under "Gas Manager BD/{node}/{id}") ----
 
     private fun push(node: String, id: String, data: Map<String, Any?>) {
-        val ref = rootRef?.child(node)?.child(id) ?: return
-        ref.setValue(data)
-            .addOnSuccessListener {
-                _lastSyncAt.value = System.currentTimeMillis()
-                _lastSyncError.value = null
-                _status.value = RtdbStatus.CONNECTED
-            }
-            .addOnFailureListener { e ->
-                Log.w(TAG, "Push failed ($node/$id): ${e.message}")
-                _lastSyncError.value = "Write failed ($node): ${e.message}"
-                if (e.message?.contains("permission", ignoreCase = true) == true) {
-                    _status.value = RtdbStatus.ERROR
-                }
-            }
+        markWritten(node, id)
+        scope.launch {
+            pushAwait(node, id, data)
+        }
     }
 
     private fun remove(node: String, id: String) {
-        rootRef?.child(node)?.child(id)?.removeValue()
-            ?.addOnFailureListener { e ->
-                Log.w(TAG, "Remove failed ($node/$id): ${e.message}")
-                _lastSyncError.value = "Delete failed ($node): ${e.message}"
-            }
+        markDeleted(node, id)
+        scope.launch {
+            removeAwait(node, id)
+        }
     }
 
-    fun pushSettings(s: ShopSettingsEntity) = push(
-        "settings", s.shopId,
-        mapOf(
-            "shopId" to s.shopId, "shopName" to s.shopName, "shopNameEn" to s.shopNameEn,
-            "address" to s.address, "phone" to s.phone, "supportPhone" to s.supportPhone,
-            "serviceAreasCsv" to s.serviceAreasCsv, "deliveryCharge" to s.deliveryCharge,
-            "deliveryCharge2Km" to s.deliveryCharge2Km, "deliveryCharge3Km" to s.deliveryCharge3Km,
-            "storeLat" to s.storeLat, "storeLng" to s.storeLng,
-            "minOrderQty" to s.minOrderQty, "openingHours" to s.openingHours,
-            "defaultDepositAmount" to s.defaultDepositAmount, "cancellationPolicy" to s.cancellationPolicy,
-            "invoicePrefix" to s.invoicePrefix, "printerWidthMm" to s.printerWidthMm,
-            "printerName" to s.printerName, "printerAddress" to s.printerAddress,
-            "autoPrintInvoice" to s.autoPrintInvoice,
-            "offerBannerText" to s.offerBannerText, "updatedAt" to s.updatedAt,
-        )
+    suspend fun pushAwait(node: String, id: String, data: Map<String, Any?>, timeoutMs: Long = 3000L): Result<Unit> {
+        markWritten(node, id)
+        val ref = rootRef?.child(node)?.child(id)
+        if (ref != null) {
+            val sdkOutcome: Result<Unit>? = withTimeoutOrNull(timeoutMs) {
+                suspendCancellableCoroutine { cont ->
+                    ref.setValue(data)
+                        .addOnSuccessListener {
+                            _lastSyncAt.value = System.currentTimeMillis()
+                            _lastSyncError.value = null
+                            _status.value = RtdbStatus.CONNECTED
+                            if (cont.isActive) cont.resume(Result.success(Unit))
+                        }
+                        .addOnFailureListener { e ->
+                            if (cont.isActive) cont.resume(Result.failure(e))
+                        }
+                }
+            }
+            if (sdkOutcome?.isSuccess == true) return Result.success(Unit)
+            val errMsg = sdkOutcome?.exceptionOrNull()?.message.orEmpty()
+            if (errMsg.contains("permission", ignoreCase = true)) {
+                _lastSyncError.value = "Write failed ($node): $errMsg"
+                _status.value = RtdbStatus.ERROR
+                return Result.failure(IllegalStateException(errMsg))
+            }
+        }
+        // Fallback to direct REST PUT if SDK is unavailable or WebSocket timed out
+        val restRes = putNodeJsonRest("$node/$id", JSONObject(data))
+        return restRes.onSuccess {
+            _lastSyncAt.value = System.currentTimeMillis()
+            _lastSyncError.value = null
+            _status.value = RtdbStatus.CONNECTED
+        }.onFailure { e ->
+            Log.w(TAG, "Push failed ($node/$id): ${e.message}")
+            _lastSyncError.value = "Write failed ($node): ${e.message}"
+            if (e.message?.contains("permission", ignoreCase = true) == true ||
+                e.message?.contains("401") == true || e.message?.contains("403") == true
+            ) {
+                _status.value = RtdbStatus.ERROR
+            }
+        }
+    }
+
+    suspend fun removeAwait(node: String, id: String, timeoutMs: Long = 3000L): Result<Unit> {
+        markDeleted(node, id)
+        val ref = rootRef?.child(node)?.child(id)
+        if (ref != null) {
+            val sdkOutcome: Result<Unit>? = withTimeoutOrNull(timeoutMs) {
+                suspendCancellableCoroutine { cont ->
+                    ref.removeValue()
+                        .addOnSuccessListener {
+                            _lastSyncAt.value = System.currentTimeMillis()
+                            _lastSyncError.value = null
+                            _status.value = RtdbStatus.CONNECTED
+                            if (cont.isActive) cont.resume(Result.success(Unit))
+                        }
+                        .addOnFailureListener { e ->
+                            if (cont.isActive) cont.resume(Result.failure(e))
+                        }
+                }
+            }
+            if (sdkOutcome?.isSuccess == true) {
+                // Fire REST DELETE too as belt-and-suspenders when connected, ignore non-fatal errors
+                deleteNodeRest("$node/$id")
+                return Result.success(Unit)
+            }
+            val errMsg = sdkOutcome?.exceptionOrNull()?.message.orEmpty()
+            if (errMsg.contains("permission", ignoreCase = true)) {
+                _lastSyncError.value = "Delete failed ($node): $errMsg"
+                _status.value = RtdbStatus.ERROR
+                return Result.failure(IllegalStateException(errMsg))
+            }
+        }
+        val restRes = deleteNodeRest("$node/$id")
+        return restRes.onSuccess {
+            _lastSyncAt.value = System.currentTimeMillis()
+            _lastSyncError.value = null
+            _status.value = RtdbStatus.CONNECTED
+        }.onFailure { e ->
+            Log.w(TAG, "Delete failed ($node/$id): ${e.message}")
+            _lastSyncError.value = "Delete failed ($node): ${e.message}"
+            if (e.message?.contains("permission", ignoreCase = true) == true ||
+                e.message?.contains("401") == true || e.message?.contains("403") == true
+            ) {
+                _status.value = RtdbStatus.ERROR
+            }
+        }
+    }
+
+    fun pushSettings(s: ShopSettingsEntity) = push("settings", s.shopId, settingsToMap(s))
+    suspend fun pushSettingsAwait(s: ShopSettingsEntity): Result<Unit> = pushAwait("settings", s.shopId, settingsToMap(s))
+
+    private fun settingsToMap(s: ShopSettingsEntity): Map<String, Any?> = mapOf(
+        "shopId" to s.shopId, "shopName" to s.shopName, "shopNameEn" to s.shopNameEn,
+        "address" to s.address, "phone" to s.phone, "supportPhone" to s.supportPhone,
+        "serviceAreasCsv" to s.serviceAreasCsv, "deliveryCharge" to s.deliveryCharge,
+        "deliveryCharge2Km" to s.deliveryCharge2Km, "deliveryCharge3Km" to s.deliveryCharge3Km,
+        "storeLat" to s.storeLat, "storeLng" to s.storeLng,
+        "minOrderQty" to s.minOrderQty, "openingHours" to s.openingHours,
+        "defaultDepositAmount" to s.defaultDepositAmount, "cancellationPolicy" to s.cancellationPolicy,
+        "invoicePrefix" to s.invoicePrefix, "printerWidthMm" to s.printerWidthMm,
+        "printerName" to s.printerName, "printerAddress" to s.printerAddress,
+        "autoPrintInvoice" to s.autoPrintInvoice,
+        "offerBannerText" to s.offerBannerText, "updatedAt" to s.updatedAt,
     )
 
-    fun pushUser(u: AppUserEntity) = push(
-        "users", u.id,
-        userToMap(u)
-    )
+    fun pushUser(u: AppUserEntity) = push("users", u.id, userToMap(u))
 
     private fun userToMap(u: AppUserEntity): Map<String, Any?> = mapOf(
         "id" to u.id, "name" to u.name, "phone" to u.phone, "email" to u.email,
@@ -627,58 +560,36 @@ class RealtimeDatabaseSync(
         "address" to u.address, "isActive" to u.isActive, "createdAt" to u.createdAt,
     )
 
-    /**
-     * Writes a user record to Firebase RTDB and waits up to [timeoutMs] for confirmation.
-     * - Explicit Firebase errors (e.g. permission denied) return Result.failure immediately.
-     * - Timeouts (e.g. temporarily offline) return Result.success so Firebase persistence syncs later.
-     */
-    suspend fun pushUserAwait(u: AppUserEntity, timeoutMs: Long = 6000L): Result<Unit> {
-        val ref = rootRef?.child("users")?.child(u.id)
-            ?: return Result.failure(IllegalStateException("Firebase Database is not initialized"))
-        val outcome: Result<Unit>? = withTimeoutOrNull(timeoutMs) {
-            suspendCancellableCoroutine { cont ->
-                ref.setValue(userToMap(u))
-                    .addOnSuccessListener {
-                        _lastSyncAt.value = System.currentTimeMillis()
-                        _lastSyncError.value = null
-                        _status.value = RtdbStatus.CONNECTED
-                        if (cont.isActive) cont.resume(Result.success(Unit))
-                    }
-                    .addOnFailureListener { e ->
-                        Log.w(TAG, "Push failed (users/${u.id}): ${e.message}")
-                        _lastSyncError.value = "Write failed (users): ${e.message}"
-                        if (e.message?.contains("permission", ignoreCase = true) == true) {
-                            _status.value = RtdbStatus.ERROR
-                        }
-                        if (cont.isActive) cont.resume(Result.failure(e))
-                    }
-            }
-        }
-        return outcome ?: Result.success(Unit)
-    }
+    suspend fun pushUserAwait(u: AppUserEntity, timeoutMs: Long = 5000L): Result<Unit> =
+        pushAwait("users", u.id, userToMap(u), timeoutMs)
 
-    fun pushBrand(b: BrandEntity) = push(
-        "brands", b.id,
-        mapOf("id" to b.id, "name" to b.name, "colorHex" to b.colorHex, "isActive" to b.isActive, "createdAt" to b.createdAt)
-    )
+    suspend fun deleteUserAwait(id: String): Result<Unit> = removeAwait("users", id)
 
+    fun pushBrand(b: BrandEntity) = push("brands", b.id, brandToMap(b))
+    suspend fun pushBrandAwait(b: BrandEntity): Result<Unit> = pushAwait("brands", b.id, brandToMap(b))
     fun deleteBrand(id: String) = remove("brands", id)
+    suspend fun deleteBrandAwait(id: String): Result<Unit> = removeAwait("brands", id)
 
-    fun pushProduct(p: ProductEntity) = push(
-        "products", p.id,
-        mapOf(
-            "id" to p.id, "brandId" to p.brandId, "brandName" to p.brandName, "name" to p.name,
-            "weightKg" to p.weightKg, "purchasePrice" to p.purchasePrice,
-            "sellingPrice" to p.sellingPrice, "newCylinderPrice" to p.newCylinderPrice,
-            "filledStock" to p.filledStock, "emptyStock" to p.emptyStock, "damagedStock" to p.damagedStock,
-            "reservedStock" to p.reservedStock, "customerHeldStock" to p.customerHeldStock,
-            "lowStockAlert" to p.lowStockAlert, "imageUrl" to p.imageUrl, "localImageKey" to p.localImageKey,
-            "isOnlineAvailable" to p.isOnlineAvailable, "isActive" to p.isActive,
-            "createdAt" to p.createdAt, "updatedAt" to p.updatedAt,
-        )
+    private fun brandToMap(b: BrandEntity): Map<String, Any?> = mapOf(
+        "id" to b.id, "name" to b.name, "colorHex" to b.colorHex,
+        "isActive" to b.isActive, "createdAt" to b.createdAt,
     )
 
+    fun pushProduct(p: ProductEntity) = push("products", p.id, productToMap(p))
+    suspend fun pushProductAwait(p: ProductEntity): Result<Unit> = pushAwait("products", p.id, productToMap(p))
     fun deleteProduct(id: String) = remove("products", id)
+    suspend fun deleteProductAwait(id: String): Result<Unit> = removeAwait("products", id)
+
+    private fun productToMap(p: ProductEntity): Map<String, Any?> = mapOf(
+        "id" to p.id, "brandId" to p.brandId, "brandName" to p.brandName, "name" to p.name,
+        "weightKg" to p.weightKg, "purchasePrice" to p.purchasePrice,
+        "sellingPrice" to p.sellingPrice, "newCylinderPrice" to p.newCylinderPrice,
+        "filledStock" to p.filledStock, "emptyStock" to p.emptyStock, "damagedStock" to p.damagedStock,
+        "reservedStock" to p.reservedStock, "customerHeldStock" to p.customerHeldStock,
+        "lowStockAlert" to p.lowStockAlert, "imageUrl" to p.imageUrl, "localImageKey" to p.localImageKey,
+        "isOnlineAvailable" to p.isOnlineAvailable, "isActive" to p.isActive,
+        "createdAt" to p.createdAt, "updatedAt" to p.updatedAt,
+    )
 
     fun pushStockMovement(m: StockMovementEntity) = push(
         "stockMovements", m.id,
@@ -691,36 +602,39 @@ class RealtimeDatabaseSync(
         )
     )
 
-    fun pushSupplier(s: SupplierEntity) = push(
-        "suppliers", s.id,
-        mapOf(
-            "id" to s.id, "name" to s.name, "company" to s.company, "phone" to s.phone,
-            "address" to s.address, "openingBalance" to s.openingBalance, "totalPurchase" to s.totalPurchase,
-            "totalPaid" to s.totalPaid, "currentDue" to s.currentDue, "createdAt" to s.createdAt,
-        )
+    fun pushSupplier(s: SupplierEntity) = push("suppliers", s.id, supplierToMap(s))
+    suspend fun pushSupplierAwait(s: SupplierEntity): Result<Unit> = pushAwait("suppliers", s.id, supplierToMap(s))
+    suspend fun deleteSupplierAwait(id: String): Result<Unit> = removeAwait("suppliers", id)
+
+    private fun supplierToMap(s: SupplierEntity): Map<String, Any?> = mapOf(
+        "id" to s.id, "name" to s.name, "company" to s.company, "phone" to s.phone,
+        "address" to s.address, "openingBalance" to s.openingBalance, "totalPurchase" to s.totalPurchase,
+        "totalPaid" to s.totalPaid, "currentDue" to s.currentDue, "createdAt" to s.createdAt,
     )
 
-    fun pushPurchase(p: PurchaseEntity) = push(
-        "purchases", p.id,
-        mapOf(
-            "id" to p.id, "invoiceNumber" to p.invoiceNumber, "supplierId" to p.supplierId,
-            "supplierName" to p.supplierName, "productId" to p.productId, "brandName" to p.brandName,
-            "weightKg" to p.weightKg, "filledQty" to p.filledQty, "emptyQty" to p.emptyQty,
-            "purchaseRate" to p.purchaseRate, "transportCost" to p.transportCost,
-            "otherCharges" to p.otherCharges, "totalAmount" to p.totalAmount, "paidAmount" to p.paidAmount,
-            "dueAmount" to p.dueAmount, "purchaseDate" to p.purchaseDate, "createdBy" to p.createdBy,
-            "createdAt" to p.createdAt,
-        )
+    fun pushPurchase(p: PurchaseEntity) = push("purchases", p.id, purchaseToMap(p))
+    suspend fun pushPurchaseAwait(p: PurchaseEntity): Result<Unit> = pushAwait("purchases", p.id, purchaseToMap(p))
+    suspend fun deletePurchaseAwait(id: String): Result<Unit> = removeAwait("purchases", id)
+
+    private fun purchaseToMap(p: PurchaseEntity): Map<String, Any?> = mapOf(
+        "id" to p.id, "invoiceNumber" to p.invoiceNumber, "supplierId" to p.supplierId,
+        "supplierName" to p.supplierName, "productId" to p.productId, "brandName" to p.brandName,
+        "weightKg" to p.weightKg, "filledQty" to p.filledQty, "emptyQty" to p.emptyQty,
+        "purchaseRate" to p.purchaseRate, "transportCost" to p.transportCost,
+        "otherCharges" to p.otherCharges, "totalAmount" to p.totalAmount, "paidAmount" to p.paidAmount,
+        "dueAmount" to p.dueAmount, "purchaseDate" to p.purchaseDate, "createdBy" to p.createdBy,
+        "createdAt" to p.createdAt,
     )
 
-    fun pushCustomer(c: CustomerEntity) = push(
-        "customers", c.id,
-        mapOf(
-            "id" to c.id, "name" to c.name, "phone" to c.phone, "address" to c.address,
-            "floor" to c.floor, "flatSide" to c.flatSide,
-            "openingDue" to c.openingDue, "currentDue" to c.currentDue, "depositBalance" to c.depositBalance,
-            "cylindersHeld" to c.cylindersHeld, "notes" to c.notes, "createdAt" to c.createdAt,
-        )
+    fun pushCustomer(c: CustomerEntity) = push("customers", c.id, customerToMap(c))
+    suspend fun pushCustomerAwait(c: CustomerEntity): Result<Unit> = pushAwait("customers", c.id, customerToMap(c))
+    suspend fun deleteCustomerAwait(id: String): Result<Unit> = removeAwait("customers", id)
+
+    private fun customerToMap(c: CustomerEntity): Map<String, Any?> = mapOf(
+        "id" to c.id, "name" to c.name, "phone" to c.phone, "address" to c.address,
+        "floor" to c.floor, "flatSide" to c.flatSide,
+        "openingDue" to c.openingDue, "currentDue" to c.currentDue, "depositBalance" to c.depositBalance,
+        "cylindersHeld" to c.cylindersHeld, "notes" to c.notes, "createdAt" to c.createdAt,
     )
 
     fun pushAddress(a: CustomerAddressEntity) = push(
@@ -735,41 +649,43 @@ class RealtimeDatabaseSync(
 
     fun deleteAddress(id: String) = remove("customerAddresses", id)
 
-    fun pushSale(s: SaleEntity) = push(
-        "sales", s.id,
-        mapOf(
-            "id" to s.id, "invoiceNumber" to s.invoiceNumber, "saleType" to s.saleType,
-            "paymentMode" to s.paymentMode, "customerId" to s.customerId, "customerName" to s.customerName,
-            "customerPhone" to s.customerPhone, "customerFloor" to s.customerFloor, "customerFlat" to s.customerFlat,
-            "productId" to s.productId, "productName" to s.productName,
-            "brandName" to s.brandName, "weightKg" to s.weightKg, "qty" to s.qty,
-            "unitPrice" to s.unitPrice, "unitCost" to s.unitCost, "emptyReceived" to s.emptyReceived,
-            "depositAmount" to s.depositAmount, "discount" to s.discount, "deliveryCharge" to s.deliveryCharge,
-            "totalAmount" to s.totalAmount, "paidAmount" to s.paidAmount, "dueAmount" to s.dueAmount,
-            "createdBy" to s.createdBy, "createdAt" to s.createdAt,
-        )
+    fun pushSale(s: SaleEntity) = push("sales", s.id, saleToMap(s))
+    suspend fun pushSaleAwait(s: SaleEntity): Result<Unit> = pushAwait("sales", s.id, saleToMap(s))
+    suspend fun deleteSaleAwait(id: String): Result<Unit> = removeAwait("sales", id)
+
+    private fun saleToMap(s: SaleEntity): Map<String, Any?> = mapOf(
+        "id" to s.id, "invoiceNumber" to s.invoiceNumber, "saleType" to s.saleType,
+        "paymentMode" to s.paymentMode, "customerId" to s.customerId, "customerName" to s.customerName,
+        "customerPhone" to s.customerPhone, "customerFloor" to s.customerFloor, "customerFlat" to s.customerFlat,
+        "productId" to s.productId, "productName" to s.productName,
+        "brandName" to s.brandName, "weightKg" to s.weightKg, "qty" to s.qty,
+        "unitPrice" to s.unitPrice, "unitCost" to s.unitCost, "emptyReceived" to s.emptyReceived,
+        "depositAmount" to s.depositAmount, "discount" to s.discount, "deliveryCharge" to s.deliveryCharge,
+        "totalAmount" to s.totalAmount, "paidAmount" to s.paidAmount, "dueAmount" to s.dueAmount,
+        "createdBy" to s.createdBy, "createdAt" to s.createdAt,
     )
 
-    fun pushOrder(o: OnlineOrderEntity) = push(
-        "onlineOrders", o.id,
-        mapOf(
-            "id" to o.id, "orderNumber" to o.orderNumber, "clientRequestId" to o.clientRequestId,
-            "customerId" to o.customerId, "customerName" to o.customerName, "phone" to o.phone,
-            "district" to o.district, "area" to o.area, "deliveryAddress" to o.deliveryAddress,
-            "customerFloor" to o.customerFloor, "customerFlat" to o.customerFlat,
-            "deliveryInstructions" to o.deliveryInstructions, "expectedEmptyReturn" to o.expectedEmptyReturn,
-            "actualEmptyReceived" to o.actualEmptyReceived, "missingEmptyQuantity" to o.missingEmptyQuantity,
-            "emptyReturnBreakdown" to o.emptyReturnBreakdown, "isNewCylinderOrder" to o.isNewCylinderOrder,
-            "depositAmount" to o.depositAmount, "deliveryOption" to o.deliveryOption,
-            "distanceKm" to o.distanceKm, "deliveryCharge" to o.deliveryCharge, "discount" to o.discount,
-            "subtotal" to o.subtotal, "totalAmount" to o.totalAmount, "codAmount" to o.codAmount,
-            "codCollected" to o.codCollected, "codVerified" to o.codVerified, "paymentMethod" to o.paymentMethod,
-            "paymentStatus" to o.paymentStatus, "orderStatus" to o.orderStatus, "deliveryResult" to o.deliveryResult,
-            "deliveryPersonId" to o.deliveryPersonId, "deliveryPersonName" to o.deliveryPersonName,
-            "deliveryNotes" to o.deliveryNotes, "cancelRequested" to o.cancelRequested,
-            "cancelReason" to o.cancelReason, "exceptionReviewed" to o.exceptionReviewed,
-            "createdAt" to o.createdAt, "updatedAt" to o.updatedAt,
-        )
+    fun pushOrder(o: OnlineOrderEntity) = push("onlineOrders", o.id, orderToMap(o))
+    suspend fun pushOrderAwait(o: OnlineOrderEntity): Result<Unit> = pushAwait("onlineOrders", o.id, orderToMap(o))
+    suspend fun deleteOrderAwait(id: String): Result<Unit> = removeAwait("onlineOrders", id)
+
+    private fun orderToMap(o: OnlineOrderEntity): Map<String, Any?> = mapOf(
+        "id" to o.id, "orderNumber" to o.orderNumber, "clientRequestId" to o.clientRequestId,
+        "customerId" to o.customerId, "customerName" to o.customerName, "phone" to o.phone,
+        "district" to o.district, "area" to o.area, "deliveryAddress" to o.deliveryAddress,
+        "customerFloor" to o.customerFloor, "customerFlat" to o.customerFlat,
+        "deliveryInstructions" to o.deliveryInstructions, "expectedEmptyReturn" to o.expectedEmptyReturn,
+        "actualEmptyReceived" to o.actualEmptyReceived, "missingEmptyQuantity" to o.missingEmptyQuantity,
+        "emptyReturnBreakdown" to o.emptyReturnBreakdown, "isNewCylinderOrder" to o.isNewCylinderOrder,
+        "depositAmount" to o.depositAmount, "deliveryOption" to o.deliveryOption,
+        "distanceKm" to o.distanceKm, "deliveryCharge" to o.deliveryCharge, "discount" to o.discount,
+        "subtotal" to o.subtotal, "totalAmount" to o.totalAmount, "codAmount" to o.codAmount,
+        "codCollected" to o.codCollected, "codVerified" to o.codVerified, "paymentMethod" to o.paymentMethod,
+        "paymentStatus" to o.paymentStatus, "orderStatus" to o.orderStatus, "deliveryResult" to o.deliveryResult,
+        "deliveryPersonId" to o.deliveryPersonId, "deliveryPersonName" to o.deliveryPersonName,
+        "deliveryNotes" to o.deliveryNotes, "cancelRequested" to o.cancelRequested,
+        "cancelReason" to o.cancelReason, "exceptionReviewed" to o.exceptionReviewed,
+        "createdAt" to o.createdAt, "updatedAt" to o.updatedAt,
     )
 
     fun pushOrderItem(i: OrderItemEntity) = push(
@@ -781,6 +697,8 @@ class RealtimeDatabaseSync(
             "lineTotal" to i.lineTotal, "isNewCylinder" to i.isNewCylinder, "depositPerUnit" to i.depositPerUnit,
         )
     )
+
+    fun deleteOrderItem(id: String) = remove("orderItems", id)
 
     fun pushCylinderLedger(e: CylinderLedgerEntity) = push(
         "customerCylinderLedger", e.id,
@@ -800,13 +718,14 @@ class RealtimeDatabaseSync(
         )
     )
 
-    fun pushExpense(e: ExpenseEntity) = push(
-        "expenses", e.id,
-        mapOf(
-            "id" to e.id, "category" to e.category, "amount" to e.amount, "description" to e.description,
-            "paymentMethod" to e.paymentMethod, "createdBy" to e.createdBy,
-            "expenseDate" to e.expenseDate, "createdAt" to e.createdAt,
-        )
+    fun pushExpense(e: ExpenseEntity) = push("expenses", e.id, expenseToMap(e))
+    suspend fun pushExpenseAwait(e: ExpenseEntity): Result<Unit> = pushAwait("expenses", e.id, expenseToMap(e))
+    suspend fun deleteExpenseAwait(id: String): Result<Unit> = removeAwait("expenses", id)
+
+    private fun expenseToMap(e: ExpenseEntity): Map<String, Any?> = mapOf(
+        "id" to e.id, "category" to e.category, "amount" to e.amount, "description" to e.description,
+        "paymentMethod" to e.paymentMethod, "createdBy" to e.createdBy,
+        "expenseDate" to e.expenseDate, "createdAt" to e.createdAt,
     )
 
     fun pushDueCollection(d: DueCollectionEntity) = push(
@@ -818,6 +737,8 @@ class RealtimeDatabaseSync(
         )
     )
 
+    fun deleteDueCollection(id: String) = remove("dueCollections", id)
+
     fun pushCashTx(c: CashTransactionEntity) = push(
         "cashTransactions", c.id,
         mapOf(
@@ -826,6 +747,8 @@ class RealtimeDatabaseSync(
             "createdBy" to c.createdBy, "createdAt" to c.createdAt,
         )
     )
+
+    fun deleteCashTx(id: String) = remove("cashTransactions", id)
 
     fun pushNotification(n: AppNotificationEntity) = push(
         "notifications", n.id,
@@ -847,21 +770,21 @@ class RealtimeDatabaseSync(
 
     /**
      * Brings Firebase RTDB online, ensures real-time listeners & keepSynced are active,
-     * and runs a read-only server pull so freshly installed phones load products & users immediately.
+     * and runs a read-only server pull across all nodes so every device stays immediately in sync.
      */
     fun refreshOnline() {
         runCatching { firebaseDb?.goOnline() }
         runCatching { rootRef?.keepSynced(true) }
         startRealtimeListeners()
         val now = System.currentTimeMillis()
-        if (now - lastPullAttemptAt > 3000L) {
+        if (now - lastPullAttemptAt > 2500L) {
             scope.launch { pullAllNow(force = false) }
         }
     }
 
     /**
-     * Read-only one-shot pull of core catalog/auth nodes from Firebase RTDB into Room.
-     * Never writes or seeds anything back to Firebase.
+     * Pulls ALL nodes from Firebase RTDB into Room (with REST fallback) and reconciles deletions.
+     * Never auto-seeds or overwrites local-only user_owner_1 or unsaved recent local writes.
      */
     suspend fun pullAllNow(force: Boolean = true) {
         val monitor = networkMonitor
@@ -885,10 +808,10 @@ class RealtimeDatabaseSync(
             suspend fun syncNode(
                 node: String,
                 onSdkSnap: suspend (DataSnapshot) -> Unit,
-                onRestJson: suspend (JSONObject) -> Unit,
+                onRestJson: suspend (JSONObject?) -> Unit,
             ) {
                 val sdkRes = if (root != null) {
-                    fetchSnapshot(root.child(node), timeoutMs = 6000L)
+                    fetchSnapshot(root.child(node), timeoutMs = 4500L)
                 } else {
                     Result.failure(IllegalStateException("Firebase SDK unavailable"))
                 }
@@ -907,7 +830,7 @@ class RealtimeDatabaseSync(
                 val restRes = fetchNodeJsonRest(node)
                 restRes.onSuccess { json ->
                     anySuccess = true
-                    if (json != null) runCatching { onRestJson(json) }
+                    runCatching { onRestJson(json) }
                 }.onFailure { re ->
                     val rMsg = re.message.orEmpty()
                     if (rMsg.contains("permission", ignoreCase = true) || rMsg.contains("401") || rMsg.contains("403")) {
@@ -915,6 +838,63 @@ class RealtimeDatabaseSync(
                     }
                     if (firstError == null) firstError = "$node: ${rMsg.ifBlank { sdkErr }}"
                 }
+            }
+
+            suspend fun <T> syncCollection(
+                node: String,
+                fromSnap: (DataSnapshot) -> T?,
+                fromJson: (JSONObject, String) -> T?,
+                getId: (T) -> String,
+                upsert: suspend (T) -> Unit,
+                localIds: suspend () -> List<String>,
+                deleteLocal: suspend (String) -> Unit,
+                protectLocalId: ((String) -> Boolean)? = null,
+            ) {
+                syncNode(
+                    node = node,
+                    onSdkSnap = { snap ->
+                        val remoteIds = HashSet<String>()
+                        snap.children.forEach { c ->
+                            runCatching {
+                                fromSnap(c)?.let { item ->
+                                    val id = getId(item)
+                                    remoteIds.add(id)
+                                    if (!isRecentlyDeleted(node, id)) upsert(item)
+                                }
+                            }
+                        }
+                        localIds().forEach { localId ->
+                            if (localId !in remoteIds &&
+                                !isRecentlyWritten(node, localId) &&
+                                protectLocalId?.invoke(localId) != true
+                            ) {
+                                deleteLocal(localId)
+                            }
+                        }
+                    },
+                    onRestJson = { json ->
+                        val remoteIds = HashSet<String>()
+                        json?.keys()?.forEach { k ->
+                            json.optJSONObject(k)?.let { obj ->
+                                runCatching {
+                                    fromJson(obj, k)?.let { item ->
+                                        val id = getId(item)
+                                        remoteIds.add(id)
+                                        if (!isRecentlyDeleted(node, id)) upsert(item)
+                                    }
+                                }
+                            }
+                        }
+                        localIds().forEach { localId ->
+                            if (localId !in remoteIds &&
+                                !isRecentlyWritten(node, localId) &&
+                                protectLocalId?.invoke(localId) != true
+                            ) {
+                                deleteLocal(localId)
+                            }
+                        }
+                    },
+                )
             }
 
             syncNode(
@@ -926,60 +906,231 @@ class RealtimeDatabaseSync(
                     }
                 },
                 onRestJson = { json ->
-                    json.optJSONObject("default_shop")?.let { s ->
+                    json?.optJSONObject("default_shop")?.let { s ->
                         val local = db.shopSettingsDao().getSettings()
                         db.shopSettingsDao().upsert(s.toSettingsEntity(local))
                     }
                 },
             )
 
+            // Batch 1: Core Catalog, Users, Customers & Suppliers
             coroutineScope {
-                val bJob = async {
-                    syncNode(
-                        node = "brands",
-                        onSdkSnap = { snap ->
-                            snap.children.forEach { c -> runCatching { c.toBrandEntity()?.let { db.brandDao().upsert(it) } } }
-                        },
-                        onRestJson = { json ->
-                            json.keys().forEach { k ->
-                                json.optJSONObject(k)?.let { obj ->
-                                    runCatching { obj.toBrandEntity(k)?.let { db.brandDao().upsert(it) } }
-                                }
-                            }
-                        },
-                    )
-                }
-                val pJob = async {
-                    syncNode(
-                        node = "products",
-                        onSdkSnap = { snap ->
-                            snap.children.forEach { c -> runCatching { c.toProductEntity()?.let { db.productDao().upsert(it) } } }
-                        },
-                        onRestJson = { json ->
-                            json.keys().forEach { k ->
-                                json.optJSONObject(k)?.let { obj ->
-                                    runCatching { obj.toProductEntity(k)?.let { db.productDao().upsert(it) } }
-                                }
-                            }
-                        },
-                    )
-                }
-                val uJob = async {
-                    syncNode(
-                        node = "users",
-                        onSdkSnap = { snap ->
-                            snap.children.forEach { c -> runCatching { c.toUserEntity()?.let { db.appUserDao().upsert(it) } } }
-                        },
-                        onRestJson = { json ->
-                            json.keys().forEach { k ->
-                                json.optJSONObject(k)?.let { obj ->
-                                    runCatching { obj.toUserEntity(k)?.let { db.appUserDao().upsert(it) } }
-                                }
-                            }
-                        },
-                    )
-                }
-                awaitAll(bJob, pJob, uJob)
+                val jobs = listOf(
+                    async {
+                        syncCollection(
+                            node = "brands",
+                            fromSnap = { it.toBrandEntity() },
+                            fromJson = { obj, k -> obj.toBrandEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.brandDao().upsert(it) },
+                            localIds = { db.brandDao().getAll().map { it.id } },
+                            deleteLocal = { db.brandDao().deleteById(it) },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "products",
+                            fromSnap = { it.toProductEntity() },
+                            fromJson = { obj, k -> obj.toProductEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.productDao().upsert(it) },
+                            localIds = { db.productDao().getAll().map { it.id } },
+                            deleteLocal = { db.productDao().deleteById(it) },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "users",
+                            fromSnap = { it.toUserEntity() },
+                            fromJson = { obj, k -> obj.toUserEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.appUserDao().upsert(it) },
+                            localIds = { db.appUserDao().getAll().map { it.id } },
+                            deleteLocal = { db.appUserDao().deleteById(it) },
+                            protectLocalId = { it == "user_owner_1" },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "customers",
+                            fromSnap = { it.toCustomerEntity() },
+                            fromJson = { obj, k -> obj.toCustomerEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.customerDao().upsert(it) },
+                            localIds = { db.customerDao().getAll().map { it.id } },
+                            deleteLocal = { db.customerDao().deleteById(it) },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "suppliers",
+                            fromSnap = { it.toSupplierEntity() },
+                            fromJson = { obj, k -> obj.toSupplierEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.supplierDao().upsert(it) },
+                            localIds = { db.supplierDao().getAll().map { it.id } },
+                            deleteLocal = { db.supplierDao().deleteById(it) },
+                        )
+                    },
+                )
+                jobs.awaitAll()
+            }
+
+            // Batch 2: Transactions, Orders, Stock Movements & Ledgers
+            coroutineScope {
+                val jobs = listOf(
+                    async {
+                        syncCollection(
+                            node = "customerAddresses",
+                            fromSnap = { it.toAddressEntity() },
+                            fromJson = { obj, k -> obj.toAddressEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.customerAddressDao().upsert(it) },
+                            localIds = { db.customerAddressDao().getAll().map { it.id } },
+                            deleteLocal = { db.customerAddressDao().deleteById(it) },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "sales",
+                            fromSnap = { it.toSaleEntity() },
+                            fromJson = { obj, k -> obj.toSaleEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.saleDao().insert(it) },
+                            localIds = { db.saleDao().getAll().map { it.id } },
+                            deleteLocal = { db.saleDao().deleteById(it) },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "purchases",
+                            fromSnap = { it.toPurchaseEntity() },
+                            fromJson = { obj, k -> obj.toPurchaseEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.purchaseDao().insert(it) },
+                            localIds = { db.purchaseDao().getAll().map { it.id } },
+                            deleteLocal = { db.purchaseDao().deleteById(it) },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "onlineOrders",
+                            fromSnap = { it.toOrderEntity() },
+                            fromJson = { obj, k -> obj.toOrderEntity(k) },
+                            getId = { it.id },
+                            upsert = { entity ->
+                                val existing = db.onlineOrderDao().getById(entity.id)
+                                if (existing == null) db.onlineOrderDao().upsertOrder(entity)
+                                else if (entity.updatedAt >= existing.updatedAt) db.onlineOrderDao().updateOrder(entity)
+                            },
+                            localIds = { db.onlineOrderDao().getAllOrders().map { it.id } },
+                            deleteLocal = {
+                                db.onlineOrderDao().deleteItemsByOrderId(it)
+                                db.onlineOrderDao().deleteById(it)
+                            },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "orderItems",
+                            fromSnap = { it.toOrderItemEntity() },
+                            fromJson = { obj, k -> obj.toOrderItemEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.onlineOrderDao().insertItems(listOf(it)) },
+                            localIds = { db.onlineOrderDao().getAllItems().map { it.id } },
+                            deleteLocal = { db.onlineOrderDao().deleteItemById(it) },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "expenses",
+                            fromSnap = { it.toExpenseEntity() },
+                            fromJson = { obj, k -> obj.toExpenseEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.financeDao().insertExpense(it) },
+                            localIds = { db.financeDao().getAllExpenses().map { it.id } },
+                            deleteLocal = { db.financeDao().deleteExpenseById(it) },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "dueCollections",
+                            fromSnap = { it.toDueCollectionEntity() },
+                            fromJson = { obj, k -> obj.toDueCollectionEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.financeDao().insertDueCollection(it) },
+                            localIds = { db.financeDao().getAllDueCollections().map { it.id } },
+                            deleteLocal = { db.financeDao().deleteDueCollectionById(it) },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "deposits",
+                            fromSnap = { it.toDepositEntity() },
+                            fromJson = { obj, k -> obj.toDepositEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.financeDao().insertDeposit(it) },
+                            localIds = { db.financeDao().getAllDeposits().map { it.id } },
+                            deleteLocal = { db.financeDao().deleteDepositById(it) },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "customerCylinderLedger",
+                            fromSnap = { it.toCylinderLedgerEntity() },
+                            fromJson = { obj, k -> obj.toCylinderLedgerEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.financeDao().insertCylinderLedger(it) },
+                            localIds = { db.financeDao().getAllCylinderLedger().map { it.id } },
+                            deleteLocal = { db.financeDao().deleteCylinderLedgerById(it) },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "cashTransactions",
+                            fromSnap = { it.toCashTxEntity() },
+                            fromJson = { obj, k -> obj.toCashTxEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.financeDao().insertCashTransaction(it) },
+                            localIds = { db.financeDao().getAllCashTransactions().map { it.id } },
+                            deleteLocal = { db.financeDao().deleteCashTransactionById(it) },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "stockMovements",
+                            fromSnap = { it.toStockMovementEntity() },
+                            fromJson = { obj, k -> obj.toStockMovementEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.stockMovementDao().insert(it) },
+                            localIds = { db.stockMovementDao().getAll().map { it.id } },
+                            deleteLocal = { db.stockMovementDao().deleteById(it) },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "notifications",
+                            fromSnap = { it.toNotificationEntity() },
+                            fromJson = { obj, k -> obj.toNotificationEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.systemDao().insertNotification(it) },
+                            localIds = { db.systemDao().getAllNotifications().map { it.id } },
+                            deleteLocal = { db.systemDao().deleteNotificationById(it) },
+                        )
+                    },
+                    async {
+                        syncCollection(
+                            node = "auditLogs",
+                            fromSnap = { it.toAuditLogEntity() },
+                            fromJson = { obj, k -> obj.toAuditLogEntity(k) },
+                            getId = { it.id },
+                            upsert = { db.systemDao().insertAuditLog(it) },
+                            localIds = { db.systemDao().getAllAuditLogs().map { it.id } },
+                            deleteLocal = { db.systemDao().deleteAuditLogById(it) },
+                        )
+                    },
+                )
+                jobs.awaitAll()
             }
 
             if (anySuccess && firstError == null) {
@@ -1007,17 +1158,13 @@ class RealtimeDatabaseSync(
         }
     }
 
-    /**
-     * Queries Firebase RTDB `users` directly (with REST fallback) to find an existing user by phone/email/ID,
-     * merges all fetched users into Room, and returns the matching user if found.
-     */
     suspend fun fetchUserByIdentifier(rawIdentifier: String, normalizedIdentifier: String): AppUserEntity? {
         val rawLower = rawIdentifier.trim().lowercase()
         val normLower = normalizedIdentifier.trim().lowercase()
         val root = rootRef
 
         val users = mutableListOf<AppUserEntity>()
-        val sdkRes = if (root != null) fetchSnapshot(root.child("users"), timeoutMs = 6000L)
+        val sdkRes = if (root != null) fetchSnapshot(root.child("users"), timeoutMs = 4500L)
         else Result.failure(IllegalStateException("Firebase unavailable"))
 
         if (sdkRes.isSuccess) {
@@ -1065,7 +1212,7 @@ class RealtimeDatabaseSync(
     suspend fun fetchUserById(userId: String): AppUserEntity? {
         val root = rootRef
         if (root != null) {
-            val snap = fetchSnapshot(root.child("users").child(userId), timeoutMs = 5000L).getOrNull()
+            val snap = fetchSnapshot(root.child("users").child(userId), timeoutMs = 4000L).getOrNull()
             if (snap != null && snap.exists()) {
                 val user = runCatching { snap.toUserEntity() }.getOrNull()
                 if (user != null) {
@@ -1080,23 +1227,51 @@ class RealtimeDatabaseSync(
         return user
     }
 
+    // ---- OkHttp REST helpers ----
+
+    private fun buildNodeUrl(nodePath: String): String {
+        val encodedRoot = URLEncoder.encode(ROOT_FOLDER, "UTF-8").replace("+", "%20")
+        val encodedPath = nodePath.split("/").joinToString("/") {
+            URLEncoder.encode(it, "UTF-8").replace("+", "%20")
+        }
+        return "$DATABASE_URL/$encodedRoot/$encodedPath.json"
+    }
+
     private suspend fun fetchNodeJsonRest(nodePath: String): Result<JSONObject?> = withContext(Dispatchers.IO) {
         runCatching {
-            val encodedRoot = URLEncoder.encode(ROOT_FOLDER, "UTF-8").replace("+", "%20")
-            val encodedPath = nodePath.split("/").joinToString("/") {
-                URLEncoder.encode(it, "UTF-8").replace("+", "%20")
-            }
-            val url = "$DATABASE_URL/$encodedRoot/$encodedPath.json"
-            val req = Request.Builder().url(url).get().build()
+            val req = Request.Builder().url(buildNodeUrl(nodePath)).get().build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    if (resp.code == 401 || resp.code == 403) {
-                        error("Permission denied (HTTP ${resp.code})")
-                    }
+                    if (resp.code == 401 || resp.code == 403) error("Permission denied (HTTP ${resp.code})")
                     error("HTTP ${resp.code}")
                 }
                 val body = resp.body?.string()?.trim().orEmpty()
                 if (body.isEmpty() || body == "null") null else JSONObject(body)
+            }
+        }
+    }
+
+    private suspend fun putNodeJsonRest(nodePath: String, payload: JSONObject): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val body = payload.toString().toRequestBody(JSON_MEDIA_TYPE)
+            val req = Request.Builder().url(buildNodeUrl(nodePath)).put(body).build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    if (resp.code == 401 || resp.code == 403) error("Permission denied (HTTP ${resp.code})")
+                    error("HTTP ${resp.code}")
+                }
+            }
+        }
+    }
+
+    private suspend fun deleteNodeRest(nodePath: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder().url(buildNodeUrl(nodePath)).delete().build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    if (resp.code == 401 || resp.code == 403) error("Permission denied (HTTP ${resp.code})")
+                    error("HTTP ${resp.code}")
+                }
             }
         }
     }
@@ -1148,7 +1323,7 @@ class RealtimeDatabaseSync(
         )
 
     private fun JSONObject.toUserEntity(fallbackKey: String): AppUserEntity? {
-        val id = optString("id", fallbackKey).trim().ifBlank { fallbackKey.trim() }
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
         val phone = optString("phone").trim()
         val hash = optString("passwordHash").trim()
         if (id.isBlank() || phone.isBlank() || hash.isBlank()) return null
@@ -1167,7 +1342,7 @@ class RealtimeDatabaseSync(
     }
 
     private fun JSONObject.toBrandEntity(fallbackKey: String): BrandEntity? {
-        val id = optString("id", fallbackKey).trim().ifBlank { fallbackKey.trim() }
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
         val name = optString("name").trim()
         if (id.isBlank() || name.isBlank()) return null
         return BrandEntity(
@@ -1180,7 +1355,7 @@ class RealtimeDatabaseSync(
     }
 
     private fun JSONObject.toProductEntity(fallbackKey: String): ProductEntity? {
-        val id = optString("id", fallbackKey).trim().ifBlank { fallbackKey.trim() }
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
         if (id.isBlank()) return null
         return ProductEntity(
             id = id,
@@ -1203,6 +1378,315 @@ class RealtimeDatabaseSync(
             isActive = optBool("isActive", true),
             createdAt = optLong("createdAt", System.currentTimeMillis()),
             updatedAt = optLong("updatedAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toCustomerEntity(fallbackKey: String): CustomerEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        return CustomerEntity(
+            id = id,
+            name = optString("name"),
+            phone = optString("phone"),
+            address = optString("address"),
+            floor = optString("floor"),
+            flatSide = optString("flatSide"),
+            openingDue = optDouble("openingDue", 0.0),
+            currentDue = optDouble("currentDue", 0.0),
+            depositBalance = optDouble("depositBalance", 0.0),
+            cylindersHeld = optInt("cylindersHeld", 0),
+            notes = optString("notes"),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toAddressEntity(fallbackKey: String): CustomerAddressEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        return CustomerAddressEntity(
+            id = id,
+            customerId = optString("customerId"),
+            recipientName = optString("recipientName"),
+            phone = optString("phone"),
+            district = optString("district"),
+            area = optString("area"),
+            fullAddress = optString("fullAddress"),
+            floor = optString("floor"),
+            flatSide = optString("flatSide"),
+            instructions = optString("instructions"),
+            isDefault = optBool("isDefault", false),
+        )
+    }
+
+    private fun JSONObject.toSupplierEntity(fallbackKey: String): SupplierEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        return SupplierEntity(
+            id = id,
+            name = optString("name"),
+            company = optString("company"),
+            phone = optString("phone"),
+            address = optString("address"),
+            openingBalance = optDouble("openingBalance", 0.0),
+            totalPurchase = optDouble("totalPurchase", 0.0),
+            totalPaid = optDouble("totalPaid", 0.0),
+            currentDue = optDouble("currentDue", 0.0),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toPurchaseEntity(fallbackKey: String): PurchaseEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        return PurchaseEntity(
+            id = id,
+            invoiceNumber = optString("invoiceNumber"),
+            supplierId = optString("supplierId"),
+            supplierName = optString("supplierName"),
+            productId = optString("productId"),
+            brandName = optString("brandName"),
+            weightKg = optInt("weightKg", 12),
+            filledQty = optInt("filledQty", 0),
+            emptyQty = optInt("emptyQty", 0),
+            purchaseRate = optDouble("purchaseRate", 0.0),
+            transportCost = optDouble("transportCost", 0.0),
+            otherCharges = optDouble("otherCharges", 0.0),
+            totalAmount = optDouble("totalAmount", 0.0),
+            paidAmount = optDouble("paidAmount", 0.0),
+            dueAmount = optDouble("dueAmount", 0.0),
+            purchaseDate = optLong("purchaseDate", System.currentTimeMillis()),
+            createdBy = optString("createdBy"),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toSaleEntity(fallbackKey: String): SaleEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        return SaleEntity(
+            id = id,
+            invoiceNumber = optString("invoiceNumber"),
+            saleType = optString("saleType"),
+            paymentMode = optString("paymentMode"),
+            customerId = optString("customerId").ifBlank { null },
+            customerName = optString("customerName"),
+            customerPhone = optString("customerPhone"),
+            customerFloor = optString("customerFloor"),
+            customerFlat = optString("customerFlat"),
+            productId = optString("productId"),
+            productName = optString("productName"),
+            brandName = optString("brandName"),
+            weightKg = optInt("weightKg", 12),
+            qty = optInt("qty", 1),
+            unitPrice = optDouble("unitPrice", 0.0),
+            unitCost = optDouble("unitCost", 0.0),
+            emptyReceived = optInt("emptyReceived", 0),
+            depositAmount = optDouble("depositAmount", 0.0),
+            discount = optDouble("discount", 0.0),
+            deliveryCharge = optDouble("deliveryCharge", 0.0),
+            totalAmount = optDouble("totalAmount", 0.0),
+            paidAmount = optDouble("paidAmount", 0.0),
+            dueAmount = optDouble("dueAmount", 0.0),
+            createdBy = optString("createdBy"),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toOrderEntity(fallbackKey: String): OnlineOrderEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        val reqId = optString("clientRequestId", id).ifBlank { id }
+        return OnlineOrderEntity(
+            id = id,
+            orderNumber = optString("orderNumber"),
+            clientRequestId = reqId,
+            customerId = optString("customerId"),
+            customerName = optString("customerName"),
+            phone = optString("phone"),
+            district = optString("district"),
+            area = optString("area"),
+            deliveryAddress = optString("deliveryAddress"),
+            customerFloor = optString("customerFloor"),
+            customerFlat = optString("customerFlat"),
+            deliveryInstructions = optString("deliveryInstructions"),
+            expectedEmptyReturn = optInt("expectedEmptyReturn", 0),
+            actualEmptyReceived = optInt("actualEmptyReceived", 0),
+            missingEmptyQuantity = optInt("missingEmptyQuantity", 0),
+            emptyReturnBreakdown = optString("emptyReturnBreakdown"),
+            isNewCylinderOrder = optBool("isNewCylinderOrder", false),
+            depositAmount = optDouble("depositAmount", 0.0),
+            deliveryOption = optString("deliveryOption", DeliveryOptions.HOME_2KM),
+            distanceKm = optDouble("distanceKm", -1.0),
+            deliveryCharge = optDouble("deliveryCharge", 0.0),
+            discount = optDouble("discount", 0.0),
+            subtotal = optDouble("subtotal", 0.0),
+            totalAmount = optDouble("totalAmount", 0.0),
+            codAmount = optDouble("codAmount", 0.0),
+            codCollected = optDouble("codCollected", 0.0),
+            codVerified = optBool("codVerified", false),
+            paymentMethod = optString("paymentMethod", "CASH_ON_DELIVERY"),
+            paymentStatus = optString("paymentStatus", PaymentStatuses.UNPAID),
+            orderStatus = optString("orderStatus", OrderStatuses.PENDING),
+            deliveryResult = optString("deliveryResult"),
+            deliveryPersonId = optString("deliveryPersonId"),
+            deliveryPersonName = optString("deliveryPersonName"),
+            deliveryNotes = optString("deliveryNotes"),
+            cancelRequested = optBool("cancelRequested", false),
+            cancelReason = optString("cancelReason"),
+            exceptionReviewed = optBool("exceptionReviewed", false),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+            updatedAt = optLong("updatedAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toOrderItemEntity(fallbackKey: String): OrderItemEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        return OrderItemEntity(
+            id = id,
+            orderId = optString("orderId"),
+            productId = optString("productId"),
+            brandName = optString("brandName"),
+            productName = optString("productName"),
+            weightKg = optInt("weightKg", 12),
+            qty = optInt("qty", 1),
+            unitPrice = optDouble("unitPrice", 0.0),
+            unitCost = optDouble("unitCost", 0.0),
+            lineTotal = optDouble("lineTotal", 0.0),
+            isNewCylinder = optBool("isNewCylinder", false),
+            depositPerUnit = optDouble("depositPerUnit", 0.0),
+        )
+    }
+
+    private fun JSONObject.toStockMovementEntity(fallbackKey: String): StockMovementEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        return StockMovementEntity(
+            id = id,
+            productId = optString("productId"),
+            productName = optString("productName"),
+            brandName = optString("brandName"),
+            weightKg = optInt("weightKg", 12),
+            movementType = optString("movementType"),
+            bucket = optString("bucket"),
+            delta = optInt("delta", 0),
+            balanceAfter = optInt("balanceAfter", 0),
+            sourceType = optString("sourceType"),
+            sourceId = optString("sourceId"),
+            note = optString("note"),
+            createdBy = optString("createdBy"),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toExpenseEntity(fallbackKey: String): ExpenseEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        return ExpenseEntity(
+            id = id,
+            category = optString("category"),
+            amount = optDouble("amount", 0.0),
+            description = optString("description"),
+            paymentMethod = optString("paymentMethod", "CASH"),
+            createdBy = optString("createdBy"),
+            expenseDate = optLong("expenseDate", System.currentTimeMillis()),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toDueCollectionEntity(fallbackKey: String): DueCollectionEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        return DueCollectionEntity(
+            id = id,
+            partyType = optString("partyType"),
+            partyId = optString("partyId"),
+            partyName = optString("partyName"),
+            amount = optDouble("amount", 0.0),
+            paymentMethod = optString("paymentMethod", "CASH"),
+            note = optString("note"),
+            createdBy = optString("createdBy"),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toDepositEntity(fallbackKey: String): DepositEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        return DepositEntity(
+            id = id,
+            customerId = optString("customerId"),
+            customerName = optString("customerName"),
+            referenceId = optString("referenceId"),
+            type = optString("type"),
+            amount = optDouble("amount", 0.0),
+            cylinderQty = optInt("cylinderQty", 0),
+            note = optString("note"),
+            createdBy = optString("createdBy"),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toCylinderLedgerEntity(fallbackKey: String): CylinderLedgerEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        return CylinderLedgerEntity(
+            id = id,
+            customerId = optString("customerId"),
+            customerName = optString("customerName"),
+            referenceId = optString("referenceId"),
+            movementType = optString("movementType"),
+            qtyChange = optInt("qtyChange", 0),
+            balanceAfter = optInt("balanceAfter", 0),
+            note = optString("note"),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toCashTxEntity(fallbackKey: String): CashTransactionEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        return CashTransactionEntity(
+            id = id,
+            type = optString("type"),
+            direction = optString("direction"),
+            amount = optDouble("amount", 0.0),
+            referenceId = optString("referenceId"),
+            description = optString("description"),
+            createdBy = optString("createdBy"),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toNotificationEntity(fallbackKey: String): AppNotificationEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        return AppNotificationEntity(
+            id = id,
+            targetRole = optString("targetRole"),
+            targetUserId = optString("targetUserId"),
+            title = optString("title"),
+            message = optString("message"),
+            type = optString("type"),
+            relatedId = optString("relatedId"),
+            isRead = optBool("isRead", false),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toAuditLogEntity(fallbackKey: String): AuditLogEntity? {
+        val id = fallbackKey.trim().ifBlank { optString("id").trim() }
+        if (id.isBlank()) return null
+        return AuditLogEntity(
+            id = id,
+            actorId = optString("actorId"),
+            actorName = optString("actorName"),
+            actorRole = optString("actorRole"),
+            action = optString("action"),
+            targetType = optString("targetType"),
+            targetId = optString("targetId"),
+            details = optString("details"),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
         )
     }
 
@@ -1246,7 +1730,7 @@ class RealtimeDatabaseSync(
         )
 
     private fun DataSnapshot.toUserEntity(): AppUserEntity? {
-        val id = str("id", key ?: "").trim()
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
         val phone = str("phone").trim()
         val hash = str("passwordHash").trim()
         if (id.isBlank() || phone.isBlank() || hash.isBlank()) return null
@@ -1265,7 +1749,7 @@ class RealtimeDatabaseSync(
     }
 
     private fun DataSnapshot.toBrandEntity(): BrandEntity? {
-        val id = str("id", key ?: "").trim()
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
         val name = str("name").trim()
         if (id.isBlank() || name.isBlank()) return null
         return BrandEntity(
@@ -1278,7 +1762,7 @@ class RealtimeDatabaseSync(
     }
 
     private fun DataSnapshot.toProductEntity(): ProductEntity? {
-        val id = str("id", key ?: "").trim()
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
         if (id.isBlank()) return null
         return ProductEntity(
             id = id,
@@ -1301,6 +1785,279 @@ class RealtimeDatabaseSync(
             isActive = bool("isActive", true),
             createdAt = lng("createdAt", System.currentTimeMillis()),
             updatedAt = lng("updatedAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toCustomerEntity(): CustomerEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        return CustomerEntity(
+            id = id,
+            name = str("name"),
+            phone = str("phone"),
+            address = str("address"),
+            floor = str("floor"),
+            flatSide = str("flatSide"),
+            openingDue = dbl("openingDue"),
+            currentDue = dbl("currentDue"),
+            depositBalance = dbl("depositBalance"),
+            cylindersHeld = int("cylindersHeld"),
+            notes = str("notes"),
+            createdAt = lng("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toAddressEntity(): CustomerAddressEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        return CustomerAddressEntity(
+            id = id,
+            customerId = str("customerId"),
+            recipientName = str("recipientName"),
+            phone = str("phone"),
+            district = str("district"),
+            area = str("area"),
+            fullAddress = str("fullAddress"),
+            floor = str("floor"),
+            flatSide = str("flatSide"),
+            instructions = str("instructions"),
+            isDefault = bool("isDefault", false),
+        )
+    }
+
+    private fun DataSnapshot.toSupplierEntity(): SupplierEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        return SupplierEntity(
+            id = id,
+            name = str("name"),
+            company = str("company"),
+            phone = str("phone"),
+            address = str("address"),
+            openingBalance = dbl("openingBalance"),
+            totalPurchase = dbl("totalPurchase"),
+            totalPaid = dbl("totalPaid"),
+            currentDue = dbl("currentDue"),
+            createdAt = lng("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toPurchaseEntity(): PurchaseEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        return PurchaseEntity(
+            id = id,
+            invoiceNumber = str("invoiceNumber"),
+            supplierId = str("supplierId"),
+            supplierName = str("supplierName"),
+            productId = str("productId"),
+            brandName = str("brandName"),
+            weightKg = int("weightKg", 12),
+            filledQty = int("filledQty"),
+            emptyQty = int("emptyQty"),
+            purchaseRate = dbl("purchaseRate"),
+            transportCost = dbl("transportCost"),
+            otherCharges = dbl("otherCharges"),
+            totalAmount = dbl("totalAmount"),
+            paidAmount = dbl("paidAmount"),
+            dueAmount = dbl("dueAmount"),
+            purchaseDate = lng("purchaseDate", System.currentTimeMillis()),
+            createdBy = str("createdBy"),
+            createdAt = lng("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toSaleEntity(): SaleEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        return SaleEntity(
+            id = id,
+            invoiceNumber = str("invoiceNumber"),
+            saleType = str("saleType"),
+            paymentMode = str("paymentMode"),
+            customerId = str("customerId").ifBlank { null },
+            customerName = str("customerName"),
+            customerPhone = str("customerPhone"),
+            customerFloor = str("customerFloor"),
+            customerFlat = str("customerFlat"),
+            productId = str("productId"),
+            productName = str("productName"),
+            brandName = str("brandName"),
+            weightKg = int("weightKg", 12),
+            qty = int("qty", 1),
+            unitPrice = dbl("unitPrice"),
+            unitCost = dbl("unitCost"),
+            emptyReceived = int("emptyReceived"),
+            depositAmount = dbl("depositAmount"),
+            discount = dbl("discount"),
+            deliveryCharge = dbl("deliveryCharge"),
+            totalAmount = dbl("totalAmount"),
+            paidAmount = dbl("paidAmount"),
+            dueAmount = dbl("dueAmount"),
+            createdBy = str("createdBy"),
+            createdAt = lng("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toOrderEntity(): OnlineOrderEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        val reqId = str("clientRequestId", id).ifBlank { id }
+        return OnlineOrderEntity(
+            id = id,
+            orderNumber = str("orderNumber"),
+            clientRequestId = reqId,
+            customerId = str("customerId"),
+            customerName = str("customerName"),
+            phone = str("phone"),
+            district = str("district"),
+            area = str("area"),
+            deliveryAddress = str("deliveryAddress"),
+            customerFloor = str("customerFloor"),
+            customerFlat = str("customerFlat"),
+            deliveryInstructions = str("deliveryInstructions"),
+            expectedEmptyReturn = int("expectedEmptyReturn"),
+            actualEmptyReceived = int("actualEmptyReceived"),
+            missingEmptyQuantity = int("missingEmptyQuantity"),
+            emptyReturnBreakdown = str("emptyReturnBreakdown"),
+            isNewCylinderOrder = bool("isNewCylinderOrder", false),
+            depositAmount = dbl("depositAmount"),
+            deliveryOption = str("deliveryOption", DeliveryOptions.HOME_2KM),
+            distanceKm = dbl("distanceKm", -1.0),
+            deliveryCharge = dbl("deliveryCharge"),
+            discount = dbl("discount"),
+            subtotal = dbl("subtotal"),
+            totalAmount = dbl("totalAmount"),
+            codAmount = dbl("codAmount"),
+            codCollected = dbl("codCollected"),
+            codVerified = bool("codVerified", false),
+            paymentMethod = str("paymentMethod", "CASH_ON_DELIVERY"),
+            paymentStatus = str("paymentStatus", PaymentStatuses.UNPAID),
+            orderStatus = str("orderStatus", OrderStatuses.PENDING),
+            deliveryResult = str("deliveryResult"),
+            deliveryPersonId = str("deliveryPersonId"),
+            deliveryPersonName = str("deliveryPersonName"),
+            deliveryNotes = str("deliveryNotes"),
+            cancelRequested = bool("cancelRequested", false),
+            cancelReason = str("cancelReason"),
+            exceptionReviewed = bool("exceptionReviewed", false),
+            createdAt = lng("createdAt", System.currentTimeMillis()),
+            updatedAt = lng("updatedAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toOrderItemEntity(): OrderItemEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        return OrderItemEntity(
+            id = id,
+            orderId = str("orderId"),
+            productId = str("productId"),
+            brandName = str("brandName"),
+            productName = str("productName"),
+            weightKg = int("weightKg", 12),
+            qty = int("qty", 1),
+            unitPrice = dbl("unitPrice"),
+            unitCost = dbl("unitCost"),
+            lineTotal = dbl("lineTotal"),
+            isNewCylinder = bool("isNewCylinder", false),
+            depositPerUnit = dbl("depositPerUnit"),
+        )
+    }
+
+    private fun DataSnapshot.toStockMovementEntity(): StockMovementEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        return StockMovementEntity(
+            id = id,
+            productId = str("productId"),
+            productName = str("productName"),
+            brandName = str("brandName"),
+            weightKg = int("weightKg", 12),
+            movementType = str("movementType"),
+            bucket = str("bucket"),
+            delta = int("delta"),
+            balanceAfter = int("balanceAfter"),
+            sourceType = str("sourceType"),
+            sourceId = str("sourceId"),
+            note = str("note"),
+            createdBy = str("createdBy"),
+            createdAt = lng("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toExpenseEntity(): ExpenseEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        return ExpenseEntity(
+            id = id, category = str("category"), amount = dbl("amount"),
+            description = str("description"), paymentMethod = str("paymentMethod", "CASH"),
+            createdBy = str("createdBy"), expenseDate = lng("expenseDate", System.currentTimeMillis()),
+            createdAt = lng("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toDueCollectionEntity(): DueCollectionEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        return DueCollectionEntity(
+            id = id, partyType = str("partyType"), partyId = str("partyId"), partyName = str("partyName"),
+            amount = dbl("amount"), paymentMethod = str("paymentMethod", "CASH"),
+            note = str("note"), createdBy = str("createdBy"), createdAt = lng("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toDepositEntity(): DepositEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        return DepositEntity(
+            id = id, customerId = str("customerId"), customerName = str("customerName"),
+            referenceId = str("referenceId"), type = str("type"), amount = dbl("amount"),
+            cylinderQty = int("cylinderQty"), note = str("note"), createdBy = str("createdBy"),
+            createdAt = lng("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toCylinderLedgerEntity(): CylinderLedgerEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        return CylinderLedgerEntity(
+            id = id, customerId = str("customerId"), customerName = str("customerName"),
+            referenceId = str("referenceId"), movementType = str("movementType"),
+            qtyChange = int("qtyChange"), balanceAfter = int("balanceAfter"),
+            note = str("note"), createdAt = lng("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toCashTxEntity(): CashTransactionEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        return CashTransactionEntity(
+            id = id, type = str("type"), direction = str("direction"), amount = dbl("amount"),
+            referenceId = str("referenceId"), description = str("description"),
+            createdBy = str("createdBy"), createdAt = lng("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toNotificationEntity(): AppNotificationEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        return AppNotificationEntity(
+            id = id, targetRole = str("targetRole"), targetUserId = str("targetUserId"),
+            title = str("title"), message = str("message"), type = str("type"),
+            relatedId = str("relatedId"), isRead = bool("isRead", false),
+            createdAt = lng("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toAuditLogEntity(): AuditLogEntity? {
+        val id = (key ?: "").trim().ifBlank { str("id").trim() }
+        if (id.isBlank()) return null
+        return AuditLogEntity(
+            id = id, actorId = str("actorId"), actorName = str("actorName"),
+            actorRole = str("actorRole"), action = str("action"), targetType = str("targetType"),
+            targetId = str("targetId"), details = str("details"),
+            createdAt = lng("createdAt", System.currentTimeMillis()),
         )
     }
 

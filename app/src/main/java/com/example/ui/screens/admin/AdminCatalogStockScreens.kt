@@ -364,7 +364,19 @@ fun AdminInventoryScreen(
         AlertDialog(
             onDismissRequest = { deleteProductTarget = null },
             title = { Text(tr(lang, "পণ্য মুছে ফেলবেন?", "Delete Product?")) },
-            text = { Text("${prod.brandName} ${prod.weightKg} KG — ${tr(lang, "পণ্যটি লোকাল ও Firebase ডাটাবেস থেকে মুছে যাবে।", "This product will be removed from local storage and Firebase.")}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("${prod.brandName} ${prod.weightKg} KG — ${tr(lang, "পণ্যটি লোকাল ও Firebase ডাটাবেস থেকে মুছে যাবে।", "This product will be removed from local storage and Firebase.")}")
+                    if (prod.reservedStock > 0) {
+                        Text(
+                            tr(lang, "সতর্কতা: এই পণ্যে ${prod.reservedStock} টি রিজার্ভড স্টক রয়েছে।", "Warning: ${prod.reservedStock} reserved stock is currently on this product."),
+                            color = StatusError,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            },
             confirmButton = {
                 Button(
                     onClick = { onDeleteProduct(prod); deleteProductTarget = null },
@@ -496,25 +508,23 @@ private fun ProductEditDialog(
                     style = MaterialTheme.typography.labelSmall,
                     color = BrandTeal,
                 )
-                if (isNew) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = initialFilled,
-                            onValueChange = { initialFilled = it; errorMsg = null },
-                            label = { Text(tr(lang, "শুরুর ভর্তি স্টক", "Opening Filled")) },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f),
-                            singleLine = true,
-                        )
-                        OutlinedTextField(
-                            value = initialEmpty,
-                            onValueChange = { initialEmpty = it; errorMsg = null },
-                            label = { Text(tr(lang, "শুরুর খালি স্টক", "Opening Empty")) },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f),
-                            singleLine = true,
-                        )
-                    }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = initialFilled,
+                        onValueChange = { initialFilled = it; errorMsg = null },
+                        label = { Text(if (isNew) tr(lang, "শুরুর ভর্তি স্টক", "Opening Filled") else tr(lang, "ভর্তি স্টক", "Filled Stock")) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = initialEmpty,
+                        onValueChange = { initialEmpty = it; errorMsg = null },
+                        label = { Text(if (isNew) tr(lang, "শুরুর খালি স্টক", "Opening Empty") else tr(lang, "খালি স্টক", "Empty Stock")) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
                 }
                 OutlinedTextField(
                     value = lowAlert,
@@ -573,8 +583,8 @@ private fun ProductEditDialog(
                         errorMsg = tr(lang, "সঠিক নতুন সিলিন্ডার মূল্য দিন", "Enter a valid new cylinder price")
                         return@Button
                     }
-                    val filledVal = if (isNew) (if (initialFilled.isBlank()) 0 else initialFilled.toSafeInt() ?: -1) else initial.filledStock
-                    val emptyVal = if (isNew) (if (initialEmpty.isBlank()) 0 else initialEmpty.toSafeInt() ?: -1) else initial.emptyStock
+                    val filledVal = if (initialFilled.isBlank()) 0 else initialFilled.toSafeInt() ?: -1
+                    val emptyVal = if (initialEmpty.isBlank()) 0 else initialEmpty.toSafeInt() ?: -1
                     if (filledVal < 0 || emptyVal < 0) {
                         errorMsg = tr(lang, "স্টক সংখ্যা সঠিক নয়", "Stock quantity cannot be negative")
                         return@Button

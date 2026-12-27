@@ -69,6 +69,25 @@ class GasRepository(
 
     private fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(16)
 
+    private fun Result<Unit>.throwIfPermissionDenied() {
+        val msg = exceptionOrNull()?.message ?: return
+        if (msg.contains("permission", ignoreCase = true) ||
+            msg.contains("401") ||
+            msg.contains("403")
+        ) {
+            error("Firebase sync denied: $msg")
+        }
+    }
+
+    private suspend fun deleteCashByRef(refId: String, pushes: MutableList<() -> Unit>) {
+        if (refId.isBlank()) return
+        val linked = financeDao.getAllCashTransactions().filter { it.referenceId == refId }
+        if (linked.isNotEmpty()) {
+            financeDao.deleteCashByReferenceId(refId)
+            linked.forEach { tx -> pushes.add { rtdb.deleteCashTx(tx.id) } }
+        }
+    }
+
     suspend fun ensureInitialized() {
         val currentSettings = settingsDao.getSettings() ?: ShopSettingsEntity().also {
             settingsDao.upsert(it)
@@ -246,7 +265,9 @@ class GasRepository(
         val cleanPhone = normalizePhoneOrId(phone)
         val cleanPin = normalizeDigits(password).trim()
         require(name.isNotBlank() && cleanPhone.isNotBlank() && cleanPin.length >= 4) { "Fill all required fields" }
-        if (userDao.findByPhone(cleanPhone) != null) {
+        if (userDao.findByPhone(cleanPhone) != null ||
+            rtdb.fetchUserByIdentifier(phone.trim(), cleanPhone) != null
+        ) {
             error("Login ID / Phone '$cleanPhone' is already in use")
         }
         val id = "emp_${newId()}"
@@ -265,7 +286,66 @@ class GasRepository(
             recordAudit(actor, "CREATE_EMPLOYEE", "USER", id, "$name ($role)", pushes)
             enqueueSync("USER", id, "CREATE", "$name ($role)")
         }
-        rtdb.pushUser(emp)
+        rtdb.pushUserAwait(emp).throwIfPermissionDenied()
+        pushes.forEach { it() }
+    }
+
+    suspend fun updateEmployee(
+        actor: AppUserEntity,
+        target: AppUserEntity,
+        name: String,
+        phone: String,
+        email: String,
+        newPassword: String,
+        role: String,
+        isActive: Boolean,
+    ): Result<Unit> = runCatching {
+        require(actor.role == UserRoles.OWNER) { "Only Owner can update employees" }
+        val cleanPhone = normalizePhoneOrId(phone)
+        require(name.isNotBlank() && cleanPhone.isNotBlank()) { "Name and Login ID / Phone required" }
+        val duplicate = userDao.findByPhone(cleanPhone)
+        require(duplicate == null || duplicate.id == target.id) {
+            "Login ID / Phone '$cleanPhone' is already in use"
+        }
+        val cleanPin = normalizeDigits(newPassword).trim()
+        if (cleanPin.isNotEmpty()) {
+            require(cleanPin.length >= 4) { "New password must be at least 4 characters" }
+        }
+        val safeRole = if (target.id == "user_owner_1" || target.id == actor.id) target.role else role
+        val safeActive = if (target.id == "user_owner_1" || target.id == actor.id) true else isActive
+        val updated = target.copy(
+            name = name.trim(),
+            phone = cleanPhone,
+            email = email.trim(),
+            passwordHash = if (cleanPin.isNotEmpty()) PasswordHasher.hash(cleanPin) else target.passwordHash,
+            role = safeRole,
+            permissionsCsv = safeRole,
+            isActive = safeActive,
+        )
+        val pushes = mutableListOf<() -> Unit>()
+        db.withTransaction {
+            userDao.upsert(updated)
+            recordAudit(actor, "UPDATE_EMPLOYEE", "USER", updated.id, "${updated.name} ($safeRole)", pushes)
+            enqueueSync("USER", updated.id, "UPDATE", "${updated.name} ($safeRole)")
+        }
+        if (updated.id != "user_owner_1") {
+            rtdb.pushUserAwait(updated).throwIfPermissionDenied()
+        }
+        pushes.forEach { it() }
+    }
+
+    suspend fun deleteEmployee(actor: AppUserEntity, target: AppUserEntity): Result<Unit> = runCatching {
+        require(actor.role == UserRoles.OWNER) { "Only Owner can delete employees" }
+        require(target.id != actor.id && target.id != "user_owner_1" && target.role != UserRoles.OWNER) {
+            "Cannot delete Owner account"
+        }
+        val pushes = mutableListOf<() -> Unit>()
+        db.withTransaction {
+            userDao.deleteById(target.id)
+            recordAudit(actor, "DELETE_EMPLOYEE", "USER", target.id, target.name, pushes)
+            enqueueSync("USER", target.id, "DELETE", target.name)
+        }
+        rtdb.deleteUserAwait(target.id).throwIfPermissionDenied()
         pushes.forEach { it() }
     }
 
@@ -276,7 +356,7 @@ class GasRepository(
         userDao.update(updated)
         val pushes = mutableListOf<() -> Unit>()
         recordAudit(actor, "TOGGLE_USER", "USER", target.id, "active=${updated.isActive}", pushes)
-        rtdb.pushUser(updated)
+        rtdb.pushUserAwait(updated).throwIfPermissionDenied()
         pushes.forEach { it() }
     }
 
@@ -316,7 +396,7 @@ class GasRepository(
         val pushes = mutableListOf<() -> Unit>()
         recordAudit(actor, "UPDATE_SETTINGS", "SETTINGS", updated.shopId, updated.shopName, pushes)
         enqueueSync("SETTINGS", updated.shopId, "UPDATE", updated.shopName)
-        rtdb.pushSettings(updated)
+        rtdb.pushSettingsAwait(updated).throwIfPermissionDenied()
         pushes.forEach { it() }
     }
 
@@ -336,26 +416,39 @@ class GasRepository(
             it.name.equals(cleanName, ignoreCase = true) && it.id != brand.id
         }
         require(existing == null) { "Brand '$cleanName' already exists" }
-        val finalBrand = if (brand.id.isBlank()) {
+        val isEdit = brand.id.isNotBlank()
+        val finalBrand = if (!isEdit) {
             brand.copy(id = "br_${newId()}", name = cleanName)
         } else {
             brand.copy(name = cleanName)
         }
-        brandDao.upsert(finalBrand)
         val pushes = mutableListOf<() -> Unit>()
-        recordAudit(actor, "SAVE_BRAND", "BRAND", finalBrand.id, finalBrand.name, pushes)
-        enqueueSync("BRAND", finalBrand.id, "UPSERT", finalBrand.name)
-        rtdb.pushBrand(finalBrand)
+        db.withTransaction {
+            brandDao.upsert(finalBrand)
+            if (isEdit) {
+                productDao.getAll().filter { it.brandId == finalBrand.id && it.brandName != cleanName }.forEach { prod ->
+                    val updatedProd = prod.copy(brandName = cleanName, updatedAt = System.currentTimeMillis())
+                    productDao.upsert(updatedProd)
+                    pushes.add { rtdb.pushProduct(updatedProd) }
+                }
+            }
+            recordAudit(actor, "SAVE_BRAND", "BRAND", finalBrand.id, finalBrand.name, pushes)
+            enqueueSync("BRAND", finalBrand.id, "UPSERT", finalBrand.name)
+        }
+        rtdb.pushBrandAwait(finalBrand).throwIfPermissionDenied()
         pushes.forEach { it() }
     }
 
     suspend fun deleteBrand(actor: AppUserEntity, brand: BrandEntity): Result<Unit> = runCatching {
         val count = productDao.countByBrand(brand.id)
         require(count == 0) { "Cannot delete brand with $count linked product(s)" }
-        brandDao.deleteById(brand.id)
         val pushes = mutableListOf<() -> Unit>()
-        recordAudit(actor, "DELETE_BRAND", "BRAND", brand.id, brand.name, pushes)
-        rtdb.deleteBrand(brand.id)
+        db.withTransaction {
+            brandDao.deleteById(brand.id)
+            recordAudit(actor, "DELETE_BRAND", "BRAND", brand.id, brand.name, pushes)
+            enqueueSync("BRAND", brand.id, "DELETE", brand.name)
+        }
+        rtdb.deleteBrandAwait(brand.id).throwIfPermissionDenied()
         pushes.forEach { it() }
     }
 
@@ -387,6 +480,7 @@ class GasRepository(
 
         val cleanName = product.name.trim().ifBlank { "$resolvedBrandName LPG" }
         val isNew = product.id.isBlank()
+        val existingProd = if (!isNew) productDao.getById(product.id) else null
         val finalProduct = product.copy(
             id = if (isNew) "prd_${newId()}" else product.id,
             brandId = resolvedBrandId,
@@ -394,57 +488,99 @@ class GasRepository(
             name = cleanName,
             updatedAt = System.currentTimeMillis(),
         )
-        productDao.upsert(finalProduct)
-        pushes.add { rtdb.pushProduct(finalProduct) }
-        if (isNew && finalProduct.filledStock > 0) {
-            val mov = StockMovementEntity(
-                id = "mov_${newId()}",
-                productId = finalProduct.id,
-                productName = finalProduct.name,
-                brandName = finalProduct.brandName,
-                weightKg = finalProduct.weightKg,
-                movementType = "STOCK_IN",
-                bucket = "FILLED",
-                delta = finalProduct.filledStock,
-                balanceAfter = finalProduct.filledStock,
-                sourceType = "OPENING_STOCK",
-                sourceId = finalProduct.id,
-                note = "Initial stock on product creation",
-                createdBy = actor.name,
-            )
-            stockDao.insert(mov)
-            pushes.add { rtdb.pushStockMovement(mov) }
+        db.withTransaction {
+            productDao.upsert(finalProduct)
+            if (isNew && finalProduct.filledStock > 0) {
+                val mov = StockMovementEntity(
+                    id = "mov_${newId()}",
+                    productId = finalProduct.id,
+                    productName = finalProduct.name,
+                    brandName = finalProduct.brandName,
+                    weightKg = finalProduct.weightKg,
+                    movementType = "STOCK_IN",
+                    bucket = "FILLED",
+                    delta = finalProduct.filledStock,
+                    balanceAfter = finalProduct.filledStock,
+                    sourceType = "OPENING_STOCK",
+                    sourceId = finalProduct.id,
+                    note = "Initial stock on product creation",
+                    createdBy = actor.name,
+                )
+                stockDao.insert(mov)
+                pushes.add { rtdb.pushStockMovement(mov) }
+            } else if (existingProd != null && finalProduct.filledStock != existingProd.filledStock) {
+                val delta = finalProduct.filledStock - existingProd.filledStock
+                val mov = StockMovementEntity(
+                    id = "mov_${newId()}",
+                    productId = finalProduct.id,
+                    productName = finalProduct.name,
+                    brandName = finalProduct.brandName,
+                    weightKg = finalProduct.weightKg,
+                    movementType = if (delta > 0) "STOCK_IN" else "STOCK_OUT",
+                    bucket = "FILLED",
+                    delta = delta,
+                    balanceAfter = finalProduct.filledStock,
+                    sourceType = "PRODUCT_EDIT",
+                    sourceId = finalProduct.id,
+                    note = "Edited filled stock",
+                    createdBy = actor.name,
+                )
+                stockDao.insert(mov)
+                pushes.add { rtdb.pushStockMovement(mov) }
+            }
+            if (isNew && finalProduct.emptyStock > 0) {
+                val mov = StockMovementEntity(
+                    id = "mov_${newId()}",
+                    productId = finalProduct.id,
+                    productName = finalProduct.name,
+                    brandName = finalProduct.brandName,
+                    weightKg = finalProduct.weightKg,
+                    movementType = "STOCK_IN",
+                    bucket = "EMPTY",
+                    delta = finalProduct.emptyStock,
+                    balanceAfter = finalProduct.emptyStock,
+                    sourceType = "OPENING_STOCK",
+                    sourceId = finalProduct.id,
+                    note = "Initial empty cylinders",
+                    createdBy = actor.name,
+                )
+                stockDao.insert(mov)
+                pushes.add { rtdb.pushStockMovement(mov) }
+            } else if (existingProd != null && finalProduct.emptyStock != existingProd.emptyStock) {
+                val delta = finalProduct.emptyStock - existingProd.emptyStock
+                val mov = StockMovementEntity(
+                    id = "mov_${newId()}",
+                    productId = finalProduct.id,
+                    productName = finalProduct.name,
+                    brandName = finalProduct.brandName,
+                    weightKg = finalProduct.weightKg,
+                    movementType = if (delta > 0) "STOCK_IN" else "STOCK_OUT",
+                    bucket = "EMPTY",
+                    delta = delta,
+                    balanceAfter = finalProduct.emptyStock,
+                    sourceType = "PRODUCT_EDIT",
+                    sourceId = finalProduct.id,
+                    note = "Edited empty stock",
+                    createdBy = actor.name,
+                )
+                stockDao.insert(mov)
+                pushes.add { rtdb.pushStockMovement(mov) }
+            }
+            recordAudit(actor, "SAVE_PRODUCT", "PRODUCT", finalProduct.id, "${finalProduct.brandName} ${finalProduct.weightKg}KG @ ${finalProduct.sellingPrice}", pushes)
+            enqueueSync("PRODUCT", finalProduct.id, "UPSERT", "${finalProduct.brandName} ${finalProduct.weightKg}KG")
         }
-        if (isNew && finalProduct.emptyStock > 0) {
-            val mov = StockMovementEntity(
-                id = "mov_${newId()}",
-                productId = finalProduct.id,
-                productName = finalProduct.name,
-                brandName = finalProduct.brandName,
-                weightKg = finalProduct.weightKg,
-                movementType = "STOCK_IN",
-                bucket = "EMPTY",
-                delta = finalProduct.emptyStock,
-                balanceAfter = finalProduct.emptyStock,
-                sourceType = "OPENING_STOCK",
-                sourceId = finalProduct.id,
-                note = "Initial empty cylinders",
-                createdBy = actor.name,
-            )
-            stockDao.insert(mov)
-            pushes.add { rtdb.pushStockMovement(mov) }
-        }
-        recordAudit(actor, "SAVE_PRODUCT", "PRODUCT", finalProduct.id, "${finalProduct.brandName} ${finalProduct.weightKg}KG @ ${finalProduct.sellingPrice}", pushes)
-        enqueueSync("PRODUCT", finalProduct.id, "UPSERT", "${finalProduct.brandName} ${finalProduct.weightKg}KG")
+        rtdb.pushProductAwait(finalProduct).throwIfPermissionDenied()
         pushes.forEach { it() }
     }
 
     suspend fun deleteProduct(actor: AppUserEntity, product: ProductEntity): Result<Unit> = runCatching {
-        require(product.reservedStock == 0) { "Cannot delete product with reserved order stock (${product.reservedStock})" }
-        productDao.deleteById(product.id)
         val pushes = mutableListOf<() -> Unit>()
-        recordAudit(actor, "DELETE_PRODUCT", "PRODUCT", product.id, "${product.brandName} ${product.weightKg}KG", pushes)
-        rtdb.deleteProduct(product.id)
+        db.withTransaction {
+            productDao.deleteById(product.id)
+            recordAudit(actor, "DELETE_PRODUCT", "PRODUCT", product.id, "${product.brandName} ${product.weightKg}KG", pushes)
+            enqueueSync("PRODUCT", product.id, "DELETE", "${product.brandName} ${product.weightKg}KG")
+        }
+        rtdb.deleteProductAwait(product.id).throwIfPermissionDenied()
         pushes.forEach { it() }
     }
 
@@ -518,10 +654,24 @@ class GasRepository(
         val final = if (supplier.id.isBlank()) {
             supplier.copy(id = "sup_${newId()}", currentDue = supplier.openingBalance)
         } else supplier
-        supplierDao.upsert(final)
         val pushes = mutableListOf<() -> Unit>()
-        recordAudit(actor, "SAVE_SUPPLIER", "SUPPLIER", final.id, final.name, pushes)
-        rtdb.pushSupplier(final)
+        db.withTransaction {
+            supplierDao.upsert(final)
+            recordAudit(actor, "SAVE_SUPPLIER", "SUPPLIER", final.id, final.name, pushes)
+            enqueueSync("SUPPLIER", final.id, "UPSERT", final.name)
+        }
+        rtdb.pushSupplierAwait(final).throwIfPermissionDenied()
+        pushes.forEach { it() }
+    }
+
+    suspend fun deleteSupplier(actor: AppUserEntity, supplier: SupplierEntity): Result<Unit> = runCatching {
+        val pushes = mutableListOf<() -> Unit>()
+        db.withTransaction {
+            supplierDao.deleteById(supplier.id)
+            recordAudit(actor, "DELETE_SUPPLIER", "SUPPLIER", supplier.id, supplier.name, pushes)
+            enqueueSync("SUPPLIER", supplier.id, "DELETE", supplier.name)
+        }
+        rtdb.deleteSupplierAwait(supplier.id).throwIfPermissionDenied()
         pushes.forEach { it() }
     }
 
@@ -540,6 +690,7 @@ class GasRepository(
         require(filledQty > 0 || emptyQty > 0) { "Enter filled or empty quantity" }
         require(purchaseRate >= 0 && transportCost >= 0 && otherCharges >= 0 && paidAmount >= 0) { "Invalid amounts" }
         val pushes = mutableListOf<() -> Unit>()
+        var savedPurchase: PurchaseEntity? = null
         db.withTransaction {
             val supplier = supplierDao.getById(supplierId) ?: error("Select a supplier")
             val product = productDao.getById(productId) ?: error("Select a product")
@@ -566,7 +717,7 @@ class GasRepository(
                 createdBy = actor.name,
             )
             purchaseDao.insert(purchase)
-            pushes.add { rtdb.pushPurchase(purchase) }
+            savedPurchase = purchase
             // Update stock
             val nextFilled = product.filledStock + filledQty
             val nextEmpty = product.emptyStock + emptyQty
@@ -640,6 +791,116 @@ class GasRepository(
             recordAudit(actor, "PURCHASE", "PURCHASE", id, "$inv total ৳$total", pushes)
             enqueueSync("PURCHASE", id, "CREATE", "$inv ${product.brandName} x$filledQty")
         }
+        savedPurchase?.let { rtdb.pushPurchaseAwait(it).throwIfPermissionDenied() }
+        pushes.forEach { it() }
+    }
+
+    suspend fun updatePurchase(
+        actor: AppUserEntity,
+        purchaseId: String,
+        filledQty: Int,
+        emptyQty: Int,
+        purchaseRate: Double,
+        transportCost: Double,
+        otherCharges: Double,
+        paidAmount: Double,
+        invoiceNumber: String,
+    ): Result<Unit> = runCatching {
+        require(filledQty > 0 || emptyQty > 0) { "Enter filled or empty quantity" }
+        require(purchaseRate >= 0 && transportCost >= 0 && otherCharges >= 0 && paidAmount >= 0) { "Invalid amounts" }
+        val pushes = mutableListOf<() -> Unit>()
+        var updatedPurchase: PurchaseEntity? = null
+        db.withTransaction {
+            val old = purchaseDao.getById(purchaseId) ?: error("Purchase not found")
+            val newInv = invoiceNumber.trim().ifBlank { old.invoiceNumber }
+            val total = (filledQty * purchaseRate) + transportCost + otherCharges
+            val due = (total - paidAmount).coerceAtLeast(0.0)
+            val updated = old.copy(
+                invoiceNumber = newInv,
+                filledQty = filledQty,
+                emptyQty = emptyQty,
+                purchaseRate = purchaseRate,
+                transportCost = transportCost,
+                otherCharges = otherCharges,
+                totalAmount = total,
+                paidAmount = paidAmount,
+                dueAmount = due,
+            )
+            purchaseDao.insert(updated)
+            updatedPurchase = updated
+
+            productDao.getById(old.productId)?.let { product ->
+                val nextFilled = (product.filledStock + (filledQty - old.filledQty)).coerceAtLeast(0)
+                val nextEmpty = (product.emptyStock + (emptyQty - old.emptyQty)).coerceAtLeast(0)
+                val upProd = product.copy(
+                    filledStock = nextFilled,
+                    emptyStock = nextEmpty,
+                    purchasePrice = if (purchaseRate > 0) purchaseRate else product.purchasePrice,
+                    updatedAt = System.currentTimeMillis(),
+                )
+                productDao.upsert(upProd)
+                pushes.add { rtdb.pushProduct(upProd) }
+            }
+
+            supplierDao.getById(old.supplierId)?.let { sup ->
+                val upSup = sup.copy(
+                    totalPurchase = (sup.totalPurchase + (total - old.totalAmount)).coerceAtLeast(0.0),
+                    totalPaid = (sup.totalPaid + (paidAmount - old.paidAmount)).coerceAtLeast(0.0),
+                    currentDue = (sup.currentDue + (due - old.dueAmount)).coerceAtLeast(0.0),
+                )
+                supplierDao.upsert(upSup)
+                pushes.add { rtdb.pushSupplier(upSup) }
+            }
+
+            deleteCashByRef(old.invoiceNumber, pushes)
+            if (paidAmount > 0) {
+                val cash = CashTransactionEntity(
+                    id = "cash_${newId()}",
+                    type = "PURCHASE_PAYMENT",
+                    direction = "OUT",
+                    amount = paidAmount,
+                    referenceId = newInv,
+                    description = "Purchase ${old.brandName} ${old.weightKg}KG x$filledQty",
+                    createdBy = actor.name,
+                )
+                financeDao.insertCashTransaction(cash)
+                pushes.add { rtdb.pushCashTx(cash) }
+            }
+            recordAudit(actor, "UPDATE_PURCHASE", "PURCHASE", purchaseId, "$newInv total ৳$total", pushes)
+            enqueueSync("PURCHASE", purchaseId, "UPDATE", "$newInv ৳$total")
+        }
+        updatedPurchase?.let { rtdb.pushPurchaseAwait(it).throwIfPermissionDenied() }
+        pushes.forEach { it() }
+    }
+
+    suspend fun deletePurchase(actor: AppUserEntity, purchase: PurchaseEntity): Result<Unit> = runCatching {
+        val pushes = mutableListOf<() -> Unit>()
+        db.withTransaction {
+            val current = purchaseDao.getById(purchase.id) ?: purchase
+            productDao.getById(current.productId)?.let { product ->
+                val upProd = product.copy(
+                    filledStock = (product.filledStock - current.filledQty).coerceAtLeast(0),
+                    emptyStock = (product.emptyStock - current.emptyQty).coerceAtLeast(0),
+                    updatedAt = System.currentTimeMillis(),
+                )
+                productDao.upsert(upProd)
+                pushes.add { rtdb.pushProduct(upProd) }
+            }
+            supplierDao.getById(current.supplierId)?.let { sup ->
+                val upSup = sup.copy(
+                    totalPurchase = (sup.totalPurchase - current.totalAmount).coerceAtLeast(0.0),
+                    totalPaid = (sup.totalPaid - current.paidAmount).coerceAtLeast(0.0),
+                    currentDue = (sup.currentDue - current.dueAmount).coerceAtLeast(0.0),
+                )
+                supplierDao.upsert(upSup)
+                pushes.add { rtdb.pushSupplier(upSup) }
+            }
+            deleteCashByRef(current.invoiceNumber, pushes)
+            purchaseDao.deleteById(current.id)
+            recordAudit(actor, "DELETE_PURCHASE", "PURCHASE", current.id, current.invoiceNumber, pushes)
+            enqueueSync("PURCHASE", current.id, "DELETE", current.invoiceNumber)
+        }
+        rtdb.deletePurchaseAwait(purchase.id).throwIfPermissionDenied()
         pushes.forEach { it() }
     }
 
@@ -650,10 +911,24 @@ class GasRepository(
         val final = if (customer.id.isBlank()) {
             customer.copy(id = "cust_${newId()}", currentDue = customer.openingDue)
         } else customer
-        customerDao.upsert(final)
         val pushes = mutableListOf<() -> Unit>()
-        recordAudit(actor, "SAVE_CUSTOMER", "CUSTOMER", final.id, final.name, pushes)
-        rtdb.pushCustomer(final)
+        db.withTransaction {
+            customerDao.upsert(final)
+            recordAudit(actor, "SAVE_CUSTOMER", "CUSTOMER", final.id, final.name, pushes)
+            enqueueSync("CUSTOMER", final.id, "UPSERT", final.name)
+        }
+        rtdb.pushCustomerAwait(final).throwIfPermissionDenied()
+        pushes.forEach { it() }
+    }
+
+    suspend fun deleteCustomer(actor: AppUserEntity, customer: CustomerEntity): Result<Unit> = runCatching {
+        val pushes = mutableListOf<() -> Unit>()
+        db.withTransaction {
+            customerDao.deleteById(customer.id)
+            recordAudit(actor, "DELETE_CUSTOMER", "CUSTOMER", customer.id, customer.name, pushes)
+            enqueueSync("CUSTOMER", customer.id, "DELETE", customer.name)
+        }
+        rtdb.deleteCustomerAwait(customer.id).throwIfPermissionDenied()
         pushes.forEach { it() }
     }
 
@@ -735,7 +1010,6 @@ class GasRepository(
                 createdBy = actor.name,
             )
             saleDao.insert(sale)
-            pushes.add { rtdb.pushSale(sale) }
             createdSale = sale
 
             // Stock updates: subtract filled, add ONLY physically received same-brand empty.
@@ -863,8 +1137,136 @@ class GasRepository(
             recordAudit(actor, "CREATE_SALE", "SALE", saleId, "$inv total ৳$total", pushes)
             enqueueSync("SALE", saleId, "CREATE", "$inv ৳$total")
         }
+        rtdb.pushSaleAwait(createdSale!!).throwIfPermissionDenied()
         pushes.forEach { it() }
         createdSale!!
+    }
+
+    suspend fun updateSale(
+        actor: AppUserEntity,
+        saleId: String,
+        customerName: String,
+        customerPhone: String,
+        customerFloor: String,
+        customerFlat: String,
+        qty: Int,
+        unitPrice: Double,
+        emptyReceived: Int,
+        discount: Double,
+        deliveryCharge: Double,
+        paidAmount: Double,
+    ): Result<Unit> = runCatching {
+        require(qty > 0) { "Quantity must be greater than zero" }
+        require(unitPrice > 0) { "Unit price must be greater than zero" }
+        val pushes = mutableListOf<() -> Unit>()
+        var updatedSale: SaleEntity? = null
+        db.withTransaction {
+            val old = saleDao.getById(saleId) ?: error("Sale not found")
+            val safeEmpty = if (old.saleType == "NEW_CYLINDER") 0 else emptyReceived.coerceIn(0, qty)
+            val total = ((qty * unitPrice) + deliveryCharge - discount).coerceAtLeast(0.0)
+            val actualPaid = paidAmount.coerceIn(0.0, total)
+            val due = (total - actualPaid).coerceAtLeast(0.0)
+            val oldHeld = if (old.saleType == "NEW_CYLINDER") 0 else (old.qty - old.emptyReceived).coerceAtLeast(0)
+            val newHeld = if (old.saleType == "NEW_CYLINDER") 0 else (qty - safeEmpty).coerceAtLeast(0)
+
+            val product = productDao.getById(old.productId)
+            if (product != null) {
+                val filledDelta = qty - old.qty
+                require(product.filledStock - product.reservedStock >= filledDelta) {
+                    "Insufficient available stock (Available: ${product.availableOnlineStock})"
+                }
+                val upProd = product.copy(
+                    filledStock = (product.filledStock - filledDelta).coerceAtLeast(0),
+                    emptyStock = (product.emptyStock + (safeEmpty - old.emptyReceived)).coerceAtLeast(0),
+                    customerHeldStock = (product.customerHeldStock + (newHeld - oldHeld)).coerceAtLeast(0),
+                    updatedAt = System.currentTimeMillis(),
+                )
+                productDao.upsert(upProd)
+                pushes.add { rtdb.pushProduct(upProd) }
+            }
+
+            if (!old.customerId.isNullOrBlank()) {
+                customerDao.getById(old.customerId)?.let { cust ->
+                    val upCust = cust.copy(
+                        currentDue = (cust.currentDue + (due - old.dueAmount)).coerceAtLeast(0.0),
+                        cylindersHeld = (cust.cylindersHeld + (newHeld - oldHeld)).coerceAtLeast(0),
+                    )
+                    customerDao.upsert(upCust)
+                    pushes.add { rtdb.pushCustomer(upCust) }
+                }
+            }
+
+            deleteCashByRef(old.invoiceNumber, pushes)
+            if (actualPaid > 0) {
+                val cash = CashTransactionEntity(
+                    id = "cash_${newId()}",
+                    type = "SALE",
+                    direction = "IN",
+                    amount = actualPaid,
+                    referenceId = old.invoiceNumber,
+                    description = "Sale ${old.brandName} ${old.weightKg}KG x$qty",
+                    createdBy = actor.name,
+                )
+                financeDao.insertCashTransaction(cash)
+                pushes.add { rtdb.pushCashTx(cash) }
+            }
+
+            val updated = old.copy(
+                customerName = customerName.trim().ifBlank { "Walk-in Customer" },
+                customerPhone = customerPhone.trim(),
+                customerFloor = customerFloor.trim(),
+                customerFlat = customerFlat.trim(),
+                qty = qty,
+                unitPrice = unitPrice,
+                emptyReceived = safeEmpty,
+                discount = discount,
+                deliveryCharge = deliveryCharge,
+                totalAmount = total,
+                paidAmount = actualPaid,
+                dueAmount = due,
+            )
+            saleDao.insert(updated)
+            updatedSale = updated
+            recordAudit(actor, "UPDATE_SALE", "SALE", saleId, "${old.invoiceNumber} total ৳$total", pushes)
+            enqueueSync("SALE", saleId, "UPDATE", "${old.invoiceNumber} ৳$total")
+        }
+        updatedSale?.let { rtdb.pushSaleAwait(it).throwIfPermissionDenied() }
+        pushes.forEach { it() }
+    }
+
+    suspend fun deleteSale(actor: AppUserEntity, sale: SaleEntity): Result<Unit> = runCatching {
+        val pushes = mutableListOf<() -> Unit>()
+        db.withTransaction {
+            val current = saleDao.getById(sale.id) ?: sale
+            val oldHeld = if (current.saleType == "NEW_CYLINDER") 0 else (current.qty - current.emptyReceived).coerceAtLeast(0)
+            productDao.getById(current.productId)?.let { product ->
+                val upProd = product.copy(
+                    filledStock = product.filledStock + current.qty,
+                    emptyStock = (product.emptyStock - current.emptyReceived).coerceAtLeast(0),
+                    customerHeldStock = (product.customerHeldStock - oldHeld).coerceAtLeast(0),
+                    updatedAt = System.currentTimeMillis(),
+                )
+                productDao.upsert(upProd)
+                pushes.add { rtdb.pushProduct(upProd) }
+            }
+            if (!current.customerId.isNullOrBlank()) {
+                customerDao.getById(current.customerId)?.let { cust ->
+                    val upCust = cust.copy(
+                        currentDue = (cust.currentDue - current.dueAmount).coerceAtLeast(0.0),
+                        depositBalance = (cust.depositBalance - current.depositAmount).coerceAtLeast(0.0),
+                        cylindersHeld = (cust.cylindersHeld - oldHeld).coerceAtLeast(0),
+                    )
+                    customerDao.upsert(upCust)
+                    pushes.add { rtdb.pushCustomer(upCust) }
+                }
+            }
+            deleteCashByRef(current.invoiceNumber, pushes)
+            saleDao.deleteById(current.id)
+            recordAudit(actor, "DELETE_SALE", "SALE", current.id, current.invoiceNumber, pushes)
+            enqueueSync("SALE", current.id, "DELETE", current.invoiceNumber)
+        }
+        rtdb.deleteSaleAwait(sale.id).throwIfPermissionDenied()
+        pushes.forEach { it() }
     }
 
     // ---- Customer Online Orders (COD ONLY + Auto Empty Return) ----
@@ -1225,6 +1627,34 @@ class GasRepository(
         enqueueSync("ORDER", order.id, "CANCEL", order.orderNumber)
     }
 
+    suspend fun deleteOrder(actor: AppUserEntity, order: OnlineOrderEntity): Result<Unit> = runCatching {
+        val pushes = mutableListOf<() -> Unit>()
+        db.withTransaction {
+            val current = orderDao.getById(order.id) ?: order
+            val items = orderDao.getItemsForOrder(current.id)
+            if (current.orderStatus == OrderStatuses.CONFIRMED ||
+                current.orderStatus == OrderStatuses.PROCESSING ||
+                current.orderStatus == OrderStatuses.OUT_FOR_DELIVERY
+            ) {
+                for (item in items) {
+                    val p = productDao.getById(item.productId) ?: continue
+                    val nextReserved = (p.reservedStock - item.qty).coerceAtLeast(0)
+                    val updatedP = p.copy(reservedStock = nextReserved, updatedAt = System.currentTimeMillis())
+                    productDao.upsert(updatedP)
+                    pushes.add { rtdb.pushProduct(updatedP) }
+                }
+            }
+            deleteCashByRef(current.orderNumber, pushes)
+            orderDao.deleteItemsByOrderId(current.id)
+            items.forEach { item -> pushes.add { rtdb.deleteOrderItem(item.id) } }
+            orderDao.deleteById(current.id)
+            recordAudit(actor, "DELETE_ORDER", "ORDER", current.id, current.orderNumber, pushes)
+            enqueueSync("ORDER", current.id, "DELETE", current.orderNumber)
+        }
+        rtdb.deleteOrderAwait(order.id).throwIfPermissionDenied()
+        pushes.forEach { it() }
+    }
+
     // ---- Delivery Completion + Physical Empty Return + COD Collection ----
 
     suspend fun completeDelivery(
@@ -1489,6 +1919,7 @@ class GasRepository(
     ): Result<Unit> = runCatching {
         require(amount > 0) { "Amount must be greater than zero" }
         val pushes = mutableListOf<() -> Unit>()
+        var savedExp: ExpenseEntity? = null
         db.withTransaction {
             val id = "exp_${newId()}"
             val exp = ExpenseEntity(
@@ -1500,7 +1931,7 @@ class GasRepository(
                 createdBy = actor.name,
             )
             financeDao.insertExpense(exp)
-            pushes.add { rtdb.pushExpense(exp) }
+            savedExp = exp
             val cash = CashTransactionEntity(
                 id = "cash_${newId()}",
                 type = "EXPENSE",
@@ -1515,6 +1946,44 @@ class GasRepository(
             recordAudit(actor, "ADD_EXPENSE", "EXPENSE", id, "$category ৳$amount", pushes)
             enqueueSync("EXPENSE", id, "CREATE", "$category ৳$amount")
         }
+        savedExp?.let { rtdb.pushExpenseAwait(it).throwIfPermissionDenied() }
+        pushes.forEach { it() }
+    }
+
+    suspend fun updateExpense(actor: AppUserEntity, expense: ExpenseEntity): Result<Unit> = runCatching {
+        require(expense.amount > 0) { "Amount must be greater than zero" }
+        val clean = expense.copy(description = expense.description.trim())
+        val pushes = mutableListOf<() -> Unit>()
+        db.withTransaction {
+            financeDao.insertExpense(clean)
+            deleteCashByRef(clean.id, pushes)
+            val cash = CashTransactionEntity(
+                id = "cash_${newId()}",
+                type = "EXPENSE",
+                direction = "OUT",
+                amount = clean.amount,
+                referenceId = clean.id,
+                description = "${clean.category}: ${clean.description}",
+                createdBy = actor.name,
+            )
+            financeDao.insertCashTransaction(cash)
+            pushes.add { rtdb.pushCashTx(cash) }
+            recordAudit(actor, "UPDATE_EXPENSE", "EXPENSE", clean.id, "${clean.category} ৳${clean.amount}", pushes)
+            enqueueSync("EXPENSE", clean.id, "UPDATE", "${clean.category} ৳${clean.amount}")
+        }
+        rtdb.pushExpenseAwait(clean).throwIfPermissionDenied()
+        pushes.forEach { it() }
+    }
+
+    suspend fun deleteExpense(actor: AppUserEntity, expense: ExpenseEntity): Result<Unit> = runCatching {
+        val pushes = mutableListOf<() -> Unit>()
+        db.withTransaction {
+            deleteCashByRef(expense.id, pushes)
+            financeDao.deleteExpenseById(expense.id)
+            recordAudit(actor, "DELETE_EXPENSE", "EXPENSE", expense.id, "${expense.category} ৳${expense.amount}", pushes)
+            enqueueSync("EXPENSE", expense.id, "DELETE", expense.category)
+        }
+        rtdb.deleteExpenseAwait(expense.id).throwIfPermissionDenied()
         pushes.forEach { it() }
     }
 

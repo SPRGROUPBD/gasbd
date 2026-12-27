@@ -454,6 +454,7 @@ private fun GasManagerRoot(vm: MainViewModel) {
                                         onVerifyCod = { oid -> vm.runAction("COD কালেকশন যাচাই সম্পন্ন") { vm.repo.verifyCodCollection(it, oid) } },
                                         onReviewException = { oid -> vm.runAction("ঘাটতি কেস পর্যালোচনা সম্পন্ন") { vm.repo.markExceptionReviewed(it, oid) } },
                                         onViewInvoice = { previewInvoice = it },
+                                        onDeleteOrder = { ord -> vm.runAction("অর্ডার মুছে ফেলা হয়েছে") { vm.repo.deleteOrder(it, ord) } },
                                     )
                                     AdminRoute.SALES -> AdminSalesScreen(
                                         sales = sales,
@@ -477,6 +478,14 @@ private fun GasManagerRoot(vm: MainViewModel) {
                                         },
                                         onViewInvoice = { previewInvoice = it },
                                         onOpenProducts = { adminRoute = AdminRoute.INVENTORY },
+                                        onUpdateSale = { sid, cn, cp, cFloor, cFlat, q, up, er, disc, del, paid ->
+                                            vm.runAction("বিক্রয় আপডেট হয়েছে") {
+                                                vm.repo.updateSale(it, sid, cn, cp, cFloor, cFlat, q, up, er, disc, del, paid)
+                                            }
+                                        },
+                                        onDeleteSale = { sale ->
+                                            vm.runAction("বিক্রয় মুছে ফেলা হয়েছে") { vm.repo.deleteSale(it, sale) }
+                                        },
                                     )
                                     AdminRoute.INVENTORY -> AdminInventoryScreen(
                                         products = products,
@@ -517,17 +526,27 @@ private fun GasManagerRoot(vm: MainViewModel) {
                                         },
                                         onOpenSuppliers = { adminRoute = AdminRoute.SUPPLIERS },
                                         onOpenProducts = { adminRoute = AdminRoute.INVENTORY },
+                                        onUpdatePurchase = { pid, fq, eq, rate, trc, oth, paid, inv ->
+                                            vm.runAction("ক্রয় আপডেট হয়েছে") {
+                                                vm.repo.updatePurchase(it, pid, fq, eq, rate, trc, oth, paid, inv)
+                                            }
+                                        },
+                                        onDeletePurchase = { pur ->
+                                            vm.runAction("ক্রয় মুছে ফেলা হয়েছে") { vm.repo.deletePurchase(it, pur) }
+                                        },
                                     )
                                     AdminRoute.CUSTOMERS -> AdminCustomersScreen(
                                         customers = customers,
                                         ledger = cylinderLedger,
                                         onBack = { adminRoute = AdminRoute.MORE },
                                         onSaveCustomer = { c -> vm.runAction("গ্রাহক সংরক্ষিত") { vm.repo.saveCustomer(it, c) } },
+                                        onDeleteCustomer = { c -> vm.runAction("গ্রাহক মুছে ফেলা হয়েছে") { vm.repo.deleteCustomer(it, c) } },
                                     )
                                     AdminRoute.SUPPLIERS -> AdminSuppliersScreen(
                                         suppliers = suppliers,
                                         onBack = { adminRoute = AdminRoute.MORE },
                                         onSaveSupplier = { s -> vm.runAction("সাপ্লায়ার সংরক্ষিত") { vm.repo.saveSupplier(it, s) } },
+                                        onDeleteSupplier = { s -> vm.runAction("সাপ্লায়ার মুছে ফেলা হয়েছে") { vm.repo.deleteSupplier(it, s) } },
                                     )
                                     AdminRoute.DEPOSITS -> AdminDepositsScreen(
                                         customers = customers,
@@ -542,6 +561,12 @@ private fun GasManagerRoot(vm: MainViewModel) {
                                         onBack = { adminRoute = AdminRoute.MORE },
                                         onAddExpense = { cat, amt, desc, meth ->
                                             vm.runAction("খরচ রেকর্ড হয়েছে") { vm.repo.recordExpense(it, cat, amt, desc, meth) }
+                                        },
+                                        onUpdateExpense = { exp ->
+                                            vm.runAction("খরচ আপডেট হয়েছে") { vm.repo.updateExpense(it, exp) }
+                                        },
+                                        onDeleteExpense = { exp ->
+                                            vm.runAction("খরচ মুছে ফেলা হয়েছে") { vm.repo.deleteExpense(it, exp) }
                                         },
                                     )
                                     AdminRoute.DUES -> AdminDuesScreen(
@@ -572,6 +597,14 @@ private fun GasManagerRoot(vm: MainViewModel) {
                                         },
                                         onToggleActive = { target ->
                                             vm.runAction("অ্যাকাউন্ট স্ট্যাটাস আপডেট") { vm.repo.toggleUserActive(it, target) }
+                                        },
+                                        onUpdateEmployee = { target, n, ph, em, pin, rl, active ->
+                                            vm.runAction("কর্মচারী তথ্য আপডেট হয়েছে") {
+                                                vm.repo.updateEmployee(it, target, n, ph, em, pin, rl, active)
+                                            }
+                                        },
+                                        onDeleteEmployee = { target ->
+                                            vm.runAction("কর্মচারী মুছে ফেলা হয়েছে") { vm.repo.deleteEmployee(it, target) }
                                         },
                                     )
                                     AdminRoute.SETTINGS -> AdminSettingsScreen(

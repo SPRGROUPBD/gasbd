@@ -31,6 +31,8 @@ import androidx.compose.material.icons.outlined.AddShoppingCart
 import androidx.compose.material.icons.outlined.Assessment
 import androidx.compose.material.icons.outlined.Badge
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.LocalShipping
 import androidx.compose.material.icons.outlined.MyLocation
@@ -46,12 +48,14 @@ import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -207,6 +211,8 @@ fun AdminExpensesScreen(
     expenses: List<ExpenseEntity>,
     onBack: () -> Unit,
     onAddExpense: (category: String, amount: Double, desc: String, method: String) -> Unit,
+    onUpdateExpense: (ExpenseEntity) -> Unit = {},
+    onDeleteExpense: (ExpenseEntity) -> Unit = {},
 ) {
     val lang = LocalAppLanguage.current
     val categories = listOf(
@@ -214,6 +220,8 @@ fun AdminExpensesScreen(
         "Loading", "Unloading", "Electricity", "Maintenance", "Other Expenses"
     )
     var showAdd by remember { mutableStateOf(false) }
+    var editingExpense by remember { mutableStateOf<ExpenseEntity?>(null) }
+    var deleteExpenseTarget by remember { mutableStateOf<ExpenseEntity?>(null) }
 
     Scaffold(
         topBar = { SubScreenHeader(tr(lang, "খরচ ব্যবস্থাপনা", "Expenses"), onBack) },
@@ -231,21 +239,30 @@ fun AdminExpensesScreen(
                             Text(e.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text("${e.paymentMethod} • ${formatDateTime(e.expenseDate)}", style = MaterialTheme.typography.labelSmall)
                         }
-                        Text(formatBdt(e.amount), fontWeight = FontWeight.Bold, color = StatusError)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(formatBdt(e.amount), fontWeight = FontWeight.Bold, color = StatusError)
+                            IconButton(onClick = { editingExpense = e }) {
+                                Icon(Icons.Outlined.Edit, contentDescription = "Edit Expense")
+                            }
+                            IconButton(onClick = { deleteExpenseTarget = e }) {
+                                Icon(Icons.Outlined.Delete, contentDescription = "Delete Expense", tint = StatusError)
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    if (showAdd) {
-        var cat by remember { mutableStateOf(categories.first()) }
-        var amount by remember { mutableStateOf("") }
-        var desc by remember { mutableStateOf("") }
-        var errorMsg by remember { mutableStateOf<String?>(null) }
+    if (showAdd || editingExpense != null) {
+        val current = editingExpense
+        var cat by remember(current?.id) { mutableStateOf(current?.category ?: categories.first()) }
+        var amount by remember(current?.id) { mutableStateOf(current?.amount?.toString()?.removeSuffix(".0") ?: "") }
+        var desc by remember(current?.id) { mutableStateOf(current?.description ?: "") }
+        var errorMsg by remember(current?.id) { mutableStateOf<String?>(null) }
         AlertDialog(
-            onDismissRequest = { showAdd = false },
-            title = { Text(tr(lang, "খরচ যোগ করুন", "Record Expense")) },
+            onDismissRequest = { showAdd = false; editingExpense = null },
+            title = { Text(if (current == null) tr(lang, "খরচ যোগ করুন", "Record Expense") else tr(lang, "খরচ সম্পাদনা", "Edit Expense")) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -263,11 +280,31 @@ fun AdminExpensesScreen(
                         errorMsg = tr(lang, "০ এর বেশি পরিমাণ লিখুন", "Enter an amount greater than 0")
                         return@Button
                     }
-                    onAddExpense(cat, amt, desc, "CASH")
-                    showAdd = false
+                    if (current == null) {
+                        onAddExpense(cat, amt, desc, "CASH")
+                        showAdd = false
+                    } else {
+                        onUpdateExpense(current.copy(category = cat, amount = amt, description = desc.trim()))
+                        editingExpense = null
+                    }
                 }) { Text(tr(lang, "সংরক্ষণ", "Save")) }
             },
-            dismissButton = { TextButton(onClick = { showAdd = false }) { Text(tr(lang, "বাতিল", "Cancel")) } },
+            dismissButton = { TextButton(onClick = { showAdd = false; editingExpense = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
+        )
+    }
+
+    deleteExpenseTarget?.let { e ->
+        AlertDialog(
+            onDismissRequest = { deleteExpenseTarget = null },
+            title = { Text(tr(lang, "খরচ মুছে ফেলবেন?", "Delete Expense?")) },
+            text = { Text("${e.category} (${formatBdt(e.amount)}) — ${tr(lang, "খরচ ও ক্যাশবুক এন্ট্রি মুছে যাবে।", "Expense & cash transaction will be deleted.")}") },
+            confirmButton = {
+                Button(
+                    onClick = { onDeleteExpense(e); deleteExpenseTarget = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                ) { Text(tr(lang, "মুছে ফেলুন", "Delete")) }
+            },
+            dismissButton = { TextButton(onClick = { deleteExpenseTarget = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
         )
     }
 }
@@ -512,9 +549,13 @@ fun AdminStaffScreen(
     onBack: () -> Unit,
     onAddEmployee: (name: String, phone: String, email: String, pass: String, role: String) -> Unit,
     onToggleActive: (AppUserEntity) -> Unit,
+    onUpdateEmployee: (target: AppUserEntity, name: String, phone: String, email: String, newPassword: String, role: String, isActive: Boolean) -> Unit = { _, _, _, _, _, _, _ -> },
+    onDeleteEmployee: (AppUserEntity) -> Unit = {},
 ) {
     val lang = LocalAppLanguage.current
     var showAdd by remember { mutableStateOf(false) }
+    var editingUser by remember { mutableStateOf<AppUserEntity?>(null) }
+    var deleteUserTarget by remember { mutableStateOf<AppUserEntity?>(null) }
 
     Scaffold(
         topBar = { SubScreenHeader(tr(lang, "কর্মচারী ও অনুমতি", "Staff & Permissions"), onBack) },
@@ -533,6 +574,12 @@ fun AdminStaffScreen(
                             Text("${u.phone} • ${roleLabel(u.role, lang)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         if (u.role != UserRoles.OWNER) {
+                            IconButton(onClick = { editingUser = u }) {
+                                Icon(Icons.Outlined.Edit, contentDescription = "Edit Employee")
+                            }
+                            IconButton(onClick = { deleteUserTarget = u }) {
+                                Icon(Icons.Outlined.Delete, contentDescription = "Delete Employee", tint = StatusError)
+                            }
                             Switch(checked = u.isActive, onCheckedChange = { onToggleActive(u) })
                         }
                     }
@@ -580,6 +627,68 @@ fun AdminStaffScreen(
                 }) { Text(tr(lang, "যোগ করুন", "Create")) }
             },
             dismissButton = { TextButton(onClick = { showAdd = false }) { Text(tr(lang, "বাতিল", "Cancel")) } },
+        )
+    }
+
+    editingUser?.let { u ->
+        var name by remember(u.id) { mutableStateOf(u.name) }
+        var phone by remember(u.id) { mutableStateOf(u.phone) }
+        var email by remember(u.id) { mutableStateOf(u.email) }
+        var newPin by remember(u.id) { mutableStateOf("") }
+        var role by remember(u.id) { mutableStateOf(u.role) }
+        var active by remember(u.id) { mutableStateOf(u.isActive) }
+        var errorMsg by remember(u.id) { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { editingUser = null },
+            title = { Text(tr(lang, "কর্মচারী সম্পাদনা", "Edit Employee")) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(UserRoles.MANAGER, UserRoles.SALESMAN, UserRoles.DELIVERY_MAN).forEach { r ->
+                            FilterChip(selected = role == r, onClick = { role = r }, label = { Text(roleLabel(r, lang)) })
+                        }
+                    }
+                    OutlinedTextField(name, { name = it; errorMsg = null }, label = { Text(tr(lang, "নাম *", "Name *")) }, singleLine = true)
+                    OutlinedTextField(phone, { phone = it; errorMsg = null }, label = { Text(tr(lang, "লগইন আইডি / মোবাইল *", "Login ID / Phone *")) }, singleLine = true)
+                    OutlinedTextField(email, { email = it }, label = { Text("Email (optional)") }, singleLine = true)
+                    OutlinedTextField(newPin, { newPin = it; errorMsg = null }, label = { Text(tr(lang, "নতুন পাসওয়ার্ড / PIN (ঐচ্ছিক)", "New Password / PIN (optional)")) }, singleLine = true)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(tr(lang, "সক্রিয় অ্যাকাউন্ট", "Active Account"))
+                        Switch(checked = active, onCheckedChange = { active = it })
+                    }
+                    errorMsg?.let { Text(it, color = StatusError, style = MaterialTheme.typography.labelSmall) }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (name.isBlank() || phone.isBlank()) {
+                        errorMsg = tr(lang, "নাম এবং লগইন আইডি/মোবাইল দিন", "Name and Login ID/Phone are required")
+                        return@Button
+                    }
+                    if (newPin.isNotBlank() && newPin.trim().length < 4) {
+                        errorMsg = tr(lang, "কমপক্ষে ৪ অক্ষরের পাসওয়ার্ড/PIN দিন", "Password / PIN must be at least 4 characters")
+                        return@Button
+                    }
+                    onUpdateEmployee(u, name.trim(), phone.trim(), email.trim(), newPin.trim(), role, active)
+                    editingUser = null
+                }) { Text(tr(lang, "সংরক্ষণ", "Save")) }
+            },
+            dismissButton = { TextButton(onClick = { editingUser = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
+        )
+    }
+
+    deleteUserTarget?.let { u ->
+        AlertDialog(
+            onDismissRequest = { deleteUserTarget = null },
+            title = { Text(tr(lang, "কর্মচারী মুছে ফেলবেন?", "Delete Employee?")) },
+            text = { Text("${u.name} (${u.phone}) — ${tr(lang, "অ্যাকাউন্টটি লোকাল ও Firebase থেকে মুছে যাবে।", "Account will be deleted from local storage & Firebase.")}") },
+            confirmButton = {
+                Button(
+                    onClick = { onDeleteEmployee(u); deleteUserTarget = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                ) { Text(tr(lang, "মুছে ফেলুন", "Delete")) }
+            },
+            dismissButton = { TextButton(onClick = { deleteUserTarget = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
         )
     }
 }

@@ -20,6 +20,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PointOfSale
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Storefront
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -89,9 +91,17 @@ fun AdminSalesScreen(
     ) -> Unit,
     onViewInvoice: (InvoiceData) -> Unit,
     onOpenProducts: () -> Unit = {},
+    onUpdateSale: (
+        saleId: String, customerName: String, customerPhone: String, customerFloor: String,
+        customerFlat: String, qty: Int, unitPrice: Double, emptyReceived: Int,
+        discount: Double, deliveryCharge: Double, paidAmount: Double
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _, _ -> },
+    onDeleteSale: (SaleEntity) -> Unit = {},
 ) {
     val lang = LocalAppLanguage.current
     var showCreate by remember { mutableStateOf(false) }
+    var editingSale by remember { mutableStateOf<SaleEntity?>(null) }
+    var deleteSaleTarget by remember { mutableStateOf<SaleEntity?>(null) }
 
     Scaffold(
         floatingActionButton = {
@@ -128,18 +138,26 @@ fun AdminSalesScreen(
                                     Text(formatBdt(s.totalAmount), fontWeight = FontWeight.Bold, color = BrandTeal)
                                 }
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
                                         StatusPill("${tr(lang, "পরিশোধ", "Paid")}: ${formatBdt(s.paidAmount)}", StatusSuccess)
                                         if (s.dueAmount > 0) StatusPill("${tr(lang, "বাকি", "Due")}: ${formatBdt(s.dueAmount)}", StatusError)
                                     }
-                                    TextButton(onClick = {
-                                        val cust = s.customerId?.let { cid -> customers.firstOrNull { it.id == cid } }
-                                        val prevDue = if (cust != null) (cust.currentDue - s.dueAmount).coerceAtLeast(0.0) else 0.0
-                                        onViewInvoice(InvoiceHelper.fromSale(s, previousDue = prevDue, customerAddress = cust?.address.orEmpty()))
-                                    }) {
-                                        Icon(Icons.Outlined.ReceiptLong, null)
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(tr(lang, "ইনভয়েস", "Invoice"))
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(onClick = { editingSale = s }) {
+                                            Icon(Icons.Outlined.Edit, contentDescription = "Edit Sale")
+                                        }
+                                        IconButton(onClick = { deleteSaleTarget = s }) {
+                                            Icon(Icons.Outlined.Delete, contentDescription = "Delete Sale", tint = StatusError)
+                                        }
+                                        TextButton(onClick = {
+                                            val cust = s.customerId?.let { cid -> customers.firstOrNull { it.id == cid } }
+                                            val prevDue = if (cust != null) (cust.currentDue - s.dueAmount).coerceAtLeast(0.0) else 0.0
+                                            onViewInvoice(InvoiceHelper.fromSale(s, previousDue = prevDue, customerAddress = cust?.address.orEmpty()))
+                                        }) {
+                                            Icon(Icons.Outlined.ReceiptLong, null)
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(tr(lang, "ইনভয়েস", "Invoice"))
+                                        }
                                     }
                                 }
                             }
@@ -293,6 +311,83 @@ fun AdminSalesScreen(
             dismissButton = { TextButton(onClick = { showCreate = false }) { Text(tr(lang, "বাতিল", "Cancel")) } },
         )
     }
+
+    editingSale?.let { s ->
+        var custName by remember(s.id) { mutableStateOf(s.customerName) }
+        var custPhone by remember(s.id) { mutableStateOf(s.customerPhone) }
+        var custFloor by remember(s.id) { mutableStateOf(s.customerFloor) }
+        var custFlat by remember(s.id) { mutableStateOf(s.customerFlat) }
+        var qty by remember(s.id) { mutableStateOf(s.qty.toString()) }
+        var unitPrice by remember(s.id) { mutableStateOf(s.unitPrice.toString().removeSuffix(".0")) }
+        var emptyRcv by remember(s.id) { mutableStateOf(s.emptyReceived.toString()) }
+        var discount by remember(s.id) { mutableStateOf(s.discount.toString().removeSuffix(".0")) }
+        var delivery by remember(s.id) { mutableStateOf(s.deliveryCharge.toString().removeSuffix(".0")) }
+        var paid by remember(s.id) { mutableStateOf(s.paidAmount.toString().removeSuffix(".0")) }
+        var errorMsg by remember(s.id) { mutableStateOf<String?>(null) }
+        val q = qty.toSafeInt() ?: 0
+        val up = unitPrice.toSafeDouble() ?: 0.0
+        val disc = discount.toSafeDouble() ?: 0.0
+        val del = delivery.toSafeDouble() ?: 0.0
+        val total = ((q.coerceAtLeast(0) * up.coerceAtLeast(0.0)) + del - disc).coerceAtLeast(0.0)
+
+        AlertDialog(
+            onDismissRequest = { editingSale = null },
+            title = { Text("${tr(lang, "বিক্রয় সম্পাদনা", "Edit Sale")} #${s.invoiceNumber}") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${s.brandName} ${s.weightKg}KG (${s.saleType})", fontWeight = FontWeight.SemiBold, color = BrandTeal)
+                    OutlinedTextField(custName, { custName = it }, label = { Text(tr(lang, "গ্রাহকের নাম", "Customer Name")) }, singleLine = true)
+                    OutlinedTextField(custPhone, { custPhone = it }, label = { Text(tr(lang, "মোবাইল", "Phone")) }, singleLine = true)
+                    FloorFlatFields(flatSide = custFlat, floor = custFloor, onFlatSideChange = { custFlat = it }, onFloorChange = { custFloor = it })
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(qty, { qty = it; errorMsg = null }, label = { Text(tr(lang, "পরিমাণ", "Qty")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(unitPrice, { unitPrice = it; errorMsg = null }, label = { Text(tr(lang, "দর ৳", "Rate ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f), singleLine = true)
+                    }
+                    if (s.saleType != "NEW_CYLINDER") {
+                        OutlinedTextField(emptyRcv, { emptyRcv = it }, label = { Text(tr(lang, "খালি প্রাপ্ত", "Empty Received")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(discount, { discount = it }, label = { Text(tr(lang, "ছাড় ৳", "Discount")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(delivery, { delivery = it }, label = { Text(tr(lang, "ডেলিভারি", "Delivery")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f), singleLine = true)
+                    }
+                    Text("${tr(lang, "সর্বমোট", "Total")}: ${formatBdt(total)}", fontWeight = FontWeight.Bold, color = BrandTeal)
+                    OutlinedTextField(paid, { paid = it }, label = { Text(tr(lang, "পরিশোধিত ৳", "Paid ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
+                    errorMsg?.let { Text(it, color = StatusError, style = MaterialTheme.typography.labelSmall) }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (q <= 0 || up <= 0.0) {
+                        errorMsg = tr(lang, "পরিমাণ ও দর ০ এর বেশি দিন", "Quantity and rate must be greater than 0")
+                        return@Button
+                    }
+                    val paidVal = (paid.toSafeDouble() ?: total).coerceIn(0.0, total)
+                    onUpdateSale(
+                        s.id, custName, custPhone, custFloor, custFlat,
+                        q, up, if (s.saleType == "NEW_CYLINDER") 0 else (emptyRcv.toSafeInt() ?: 0),
+                        disc, del, paidVal,
+                    )
+                    editingSale = null
+                }) { Text(tr(lang, "আপডেট", "Update")) }
+            },
+            dismissButton = { TextButton(onClick = { editingSale = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
+        )
+    }
+
+    deleteSaleTarget?.let { s ->
+        AlertDialog(
+            onDismissRequest = { deleteSaleTarget = null },
+            title = { Text(tr(lang, "বিক্রয় মুছে ফেলবেন?", "Delete Sale?")) },
+            text = { Text("#${s.invoiceNumber} (${s.customerName} • ${formatBdt(s.totalAmount)}) — ${tr(lang, "স্টক, গ্রাহকের বাকি এবং ক্যাশবুক সমন্বয় করে মুছে ফেলা হবে।", "Stock, customer balance & cash book will be reversed and deleted.")}") },
+            confirmButton = {
+                Button(
+                    onClick = { onDeleteSale(s); deleteSaleTarget = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                ) { Text(tr(lang, "মুছে ফেলুন", "Delete")) }
+            },
+            dismissButton = { TextButton(onClick = { deleteSaleTarget = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -305,9 +400,13 @@ fun AdminPurchasesScreen(
     onCreatePurchase: (supplierId: String, productId: String, filled: Int, empty: Int, rate: Double, transport: Double, other: Double, paid: Double, inv: String) -> Unit,
     onOpenSuppliers: () -> Unit = {},
     onOpenProducts: () -> Unit = {},
+    onUpdatePurchase: (purchaseId: String, filled: Int, empty: Int, rate: Double, transport: Double, other: Double, paid: Double, inv: String) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onDeletePurchase: (PurchaseEntity) -> Unit = {},
 ) {
     val lang = LocalAppLanguage.current
     var showAdd by remember { mutableStateOf(false) }
+    var editingPurchase by remember { mutableStateOf<PurchaseEntity?>(null) }
+    var deletePurchaseTarget by remember { mutableStateOf<PurchaseEntity?>(null) }
 
     Scaffold(
         topBar = { SubScreenHeader(tr(lang, "ক্রয় ব্যবস্থাপনা", "Purchases"), onBack) },
@@ -322,12 +421,22 @@ fun AdminPurchasesScreen(
             items(purchases, key = { it.id }) { p ->
                 Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text("#${p.invoiceNumber}", fontWeight = FontWeight.Bold)
                             Text(formatBdt(p.totalAmount), fontWeight = FontWeight.Bold, color = BrandTeal)
                         }
                         Text("${p.supplierName} • ${p.brandName} ${p.weightKg}KG", style = MaterialTheme.typography.bodyMedium)
-                        Text("${tr(lang, "ভর্তি", "Filled")}: ${p.filledQty} • ${tr(lang, "খালি", "Empty")}: ${p.emptyQty} • ${tr(lang, "বাকি", "Due")}: ${formatBdt(p.dueAmount)}", style = MaterialTheme.typography.bodySmall, color = if (p.dueAmount > 0) StatusError else StatusSuccess)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("${tr(lang, "ভর্তি", "Filled")}: ${p.filledQty} • ${tr(lang, "খালি", "Empty")}: ${p.emptyQty} • ${tr(lang, "বাকি", "Due")}: ${formatBdt(p.dueAmount)}", style = MaterialTheme.typography.bodySmall, color = if (p.dueAmount > 0) StatusError else StatusSuccess, modifier = Modifier.weight(1f))
+                            Row {
+                                IconButton(onClick = { editingPurchase = p }) {
+                                    Icon(Icons.Outlined.Edit, contentDescription = "Edit Purchase")
+                                }
+                                IconButton(onClick = { deletePurchaseTarget = p }) {
+                                    Icon(Icons.Outlined.Delete, contentDescription = "Delete Purchase", tint = StatusError)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -428,6 +537,73 @@ fun AdminPurchasesScreen(
             dismissButton = { TextButton(onClick = { showAdd = false }) { Text(tr(lang, "বাতিল", "Cancel")) } },
         )
     }
+
+    editingPurchase?.let { p ->
+        var filled by remember(p.id) { mutableStateOf(p.filledQty.toString()) }
+        var empty by remember(p.id) { mutableStateOf(p.emptyQty.toString()) }
+        var rate by remember(p.id) { mutableStateOf(p.purchaseRate.toString().removeSuffix(".0")) }
+        var transport by remember(p.id) { mutableStateOf(p.transportCost.toString().removeSuffix(".0")) }
+        var other by remember(p.id) { mutableStateOf(p.otherCharges.toString().removeSuffix(".0")) }
+        var paid by remember(p.id) { mutableStateOf(p.paidAmount.toString().removeSuffix(".0")) }
+        var inv by remember(p.id) { mutableStateOf(p.invoiceNumber) }
+        var errorMsg by remember(p.id) { mutableStateOf<String?>(null) }
+        val fQty = filled.toSafeInt() ?: 0
+        val eQty = empty.toSafeInt() ?: 0
+        val rVal = rate.toSafeDouble() ?: 0.0
+        val trVal = transport.toSafeDouble() ?: 0.0
+        val otVal = other.toSafeDouble() ?: 0.0
+        val total = (fQty.coerceAtLeast(0) * rVal.coerceAtLeast(0.0)) + trVal.coerceAtLeast(0.0) + otVal.coerceAtLeast(0.0)
+        val paidVal = paid.toSafeDouble() ?: 0.0
+
+        AlertDialog(
+            onDismissRequest = { editingPurchase = null },
+            title = { Text("${tr(lang, "ক্রয় সম্পাদনা", "Edit Purchase")} #${p.invoiceNumber}") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${p.supplierName} • ${p.brandName} ${p.weightKg}KG", fontWeight = FontWeight.SemiBold, color = BrandTeal)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(filled, { filled = it; errorMsg = null }, label = { Text(tr(lang, "ভর্তি সংখ্যা", "Filled Qty")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(empty, { empty = it; errorMsg = null }, label = { Text(tr(lang, "খালি সংখ্যা", "Empty Qty")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
+                    }
+                    OutlinedTextField(rate, { rate = it; errorMsg = null }, label = { Text(tr(lang, "ক্রয় দর ৳", "Purchase Rate ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(transport, { transport = it }, label = { Text(tr(lang, "পরিবহন", "Transport")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f), singleLine = true)
+                        OutlinedTextField(other, { other = it }, label = { Text(tr(lang, "অন্যান্য", "Other")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f), singleLine = true)
+                    }
+                    Text("${tr(lang, "মোট", "Total")}: ${formatBdt(total)}", fontWeight = FontWeight.Bold, color = BrandTeal)
+                    OutlinedTextField(paid, { paid = it }, label = { Text(tr(lang, "পরিশোধিত ৳", "Paid ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
+                    OutlinedTextField(inv, { inv = it }, label = { Text(tr(lang, "ইনভয়েস নং", "Invoice #")) }, singleLine = true)
+                    errorMsg?.let { Text(it, color = StatusError, style = MaterialTheme.typography.labelSmall) }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (fQty <= 0 && eQty <= 0) {
+                        errorMsg = tr(lang, "ভর্তি বা খালি সিলিন্ডার সংখ্যা দিন", "Enter filled or empty quantity")
+                        return@Button
+                    }
+                    onUpdatePurchase(p.id, fQty.coerceAtLeast(0), eQty.coerceAtLeast(0), rVal.coerceAtLeast(0.0), trVal.coerceAtLeast(0.0), otVal.coerceAtLeast(0.0), paidVal.coerceAtLeast(0.0), inv)
+                    editingPurchase = null
+                }) { Text(tr(lang, "আপডেট", "Update")) }
+            },
+            dismissButton = { TextButton(onClick = { editingPurchase = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
+        )
+    }
+
+    deletePurchaseTarget?.let { p ->
+        AlertDialog(
+            onDismissRequest = { deletePurchaseTarget = null },
+            title = { Text(tr(lang, "ক্রয় মুছে ফেলবেন?", "Delete Purchase?")) },
+            text = { Text("#${p.invoiceNumber} (${p.supplierName} • ${formatBdt(p.totalAmount)}) — ${tr(lang, "স্টক, সাপ্লায়ার লেজার ও ক্যাশবুক সমন্বয় করে মুছে ফেলা হবে।", "Stock, supplier ledger & cash book will be reversed and deleted.")}") },
+            confirmButton = {
+                Button(
+                    onClick = { onDeletePurchase(p); deletePurchaseTarget = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                ) { Text(tr(lang, "মুছে ফেলুন", "Delete")) }
+            },
+            dismissButton = { TextButton(onClick = { deletePurchaseTarget = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
+        )
+    }
 }
 
 @Composable
@@ -436,9 +612,11 @@ fun AdminCustomersScreen(
     ledger: List<CylinderLedgerEntity>,
     onBack: () -> Unit,
     onSaveCustomer: (CustomerEntity) -> Unit,
+    onDeleteCustomer: (CustomerEntity) -> Unit = {},
 ) {
     val lang = LocalAppLanguage.current
     var editing by remember { mutableStateOf<CustomerEntity?>(null) }
+    var deleteTarget by remember { mutableStateOf<CustomerEntity?>(null) }
 
     Scaffold(
         topBar = { SubScreenHeader(tr(lang, "গ্রাহক ও লেজার", "Customers & Ledger"), onBack) },
@@ -466,6 +644,9 @@ fun AdminCustomersScreen(
                             }
                             IconButton(onClick = { editing = c }) {
                                 Icon(Icons.Outlined.Edit, contentDescription = "Edit Customer")
+                            }
+                            IconButton(onClick = { deleteTarget = c }) {
+                                Icon(Icons.Outlined.Delete, contentDescription = "Delete Customer", tint = StatusError)
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -535,6 +716,21 @@ fun AdminCustomersScreen(
             dismissButton = { TextButton(onClick = { editing = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
         )
     }
+
+    deleteTarget?.let { c ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text(tr(lang, "গ্রাহক মুছে ফেলবেন?", "Delete Customer?")) },
+            text = { Text("${c.name} (${c.phone}) — ${tr(lang, "লোকাল ও Firebase থেকে গ্রাহকের তথ্য মুছে যাবে।", "Customer record will be removed from local storage & Firebase.")}") },
+            confirmButton = {
+                Button(
+                    onClick = { onDeleteCustomer(c); deleteTarget = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                ) { Text(tr(lang, "মুছে ফেলুন", "Delete")) }
+            },
+            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
+        )
+    }
 }
 
 @Composable
@@ -542,9 +738,11 @@ fun AdminSuppliersScreen(
     suppliers: List<SupplierEntity>,
     onBack: () -> Unit,
     onSaveSupplier: (SupplierEntity) -> Unit,
+    onDeleteSupplier: (SupplierEntity) -> Unit = {},
 ) {
     val lang = LocalAppLanguage.current
     var editing by remember { mutableStateOf<SupplierEntity?>(null) }
+    var deleteTarget by remember { mutableStateOf<SupplierEntity?>(null) }
 
     Scaffold(
         topBar = { SubScreenHeader(tr(lang, "সাপ্লায়ার ব্যবস্থাপনা", "Suppliers"), onBack) },
@@ -566,6 +764,9 @@ fun AdminSuppliersScreen(
                             }
                             IconButton(onClick = { editing = s }) {
                                 Icon(Icons.Outlined.Edit, contentDescription = "Edit Supplier")
+                            }
+                            IconButton(onClick = { deleteTarget = s }) {
+                                Icon(Icons.Outlined.Delete, contentDescription = "Delete Supplier", tint = StatusError)
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -607,6 +808,21 @@ fun AdminSuppliersScreen(
                 }) { Text(tr(lang, "সংরক্ষণ", "Save")) }
             },
             dismissButton = { TextButton(onClick = { editing = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
+        )
+    }
+
+    deleteTarget?.let { s ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text(tr(lang, "সাপ্লায়ার মুছে ফেলবেন?", "Delete Supplier?")) },
+            text = { Text("${s.name} — ${tr(lang, "লোকাল ও Firebase থেকে সাপ্লায়ার মুছে যাবে।", "Supplier will be removed from local storage & Firebase.")}") },
+            confirmButton = {
+                Button(
+                    onClick = { onDeleteSupplier(s); deleteTarget = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                ) { Text(tr(lang, "মুছে ফেলুন", "Delete")) }
+            },
+            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
         )
     }
 }

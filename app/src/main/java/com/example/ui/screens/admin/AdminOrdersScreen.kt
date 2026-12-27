@@ -19,6 +19,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.LocalShipping
 import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.ShoppingBag
@@ -86,6 +87,7 @@ fun AdminOrdersScreen(
     onVerifyCod: (String) -> Unit,
     onReviewException: (String) -> Unit,
     onViewInvoice: (InvoiceData) -> Unit,
+    onDeleteOrder: (OnlineOrderEntity) -> Unit = {},
 ) {
     val lang = LocalAppLanguage.current
     val tabs = listOf(
@@ -99,6 +101,7 @@ fun AdminOrdersScreen(
     var selectedTab by remember { mutableIntStateOf(0) }
     var assignTarget by remember { mutableStateOf<OnlineOrderEntity?>(null) }
     var cancelTarget by remember { mutableStateOf<OnlineOrderEntity?>(null) }
+    var deleteTarget by remember { mutableStateOf<OnlineOrderEntity?>(null) }
 
     val filtered = remember(orders, selectedTab) {
         when (selectedTab) {
@@ -263,6 +266,14 @@ fun AdminOrdersScreen(
                                     Spacer(Modifier.width(4.dp))
                                     Text(tr(lang, "ইনভয়েস", "Invoice"))
                                 }
+                                TextButton(
+                                    onClick = { deleteTarget = order },
+                                    colors = ButtonDefaults.textButtonColors(contentColor = StatusError),
+                                ) {
+                                    Icon(Icons.Outlined.Delete, null)
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(tr(lang, "মুছুন", "Delete"))
+                                }
                             }
                         }
                     }
@@ -316,6 +327,23 @@ fun AdminOrdersScreen(
                 ) { Text(tr(lang, "বাতিল করুন", "Cancel Order")) }
             },
             dismissButton = { TextButton(onClick = { cancelTarget = null }) { Text(tr(lang, "না", "Keep")) } },
+        )
+    }
+
+    deleteTarget?.let { order ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text(tr(lang, "অর্ডার মুছে ফেলবেন?", "Delete Order?")) },
+            text = {
+                Text("#${order.orderNumber} (${order.customerName}) — ${tr(lang, "অর্ডারটি লোকাল ও Firebase থেকে মুছে যাবে এবং রিজার্ভড স্টক রিলিজ হবে।", "Order will be deleted from local storage & Firebase, releasing any reserved stock.")}")
+            },
+            confirmButton = {
+                Button(
+                    onClick = { onDeleteOrder(order); deleteTarget = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                ) { Text(tr(lang, "মুছে ফেলুন", "Delete")) }
+            },
+            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text(tr(lang, "বাতিল", "Cancel")) } },
         )
     }
 }
