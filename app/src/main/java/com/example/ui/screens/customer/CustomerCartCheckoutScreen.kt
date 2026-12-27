@@ -54,9 +54,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.core.AppPermissionHelper
 import com.example.core.LocalAppLanguage
 import com.example.core.LocationHelper
 import com.example.core.formatBdt
+import com.example.core.toSafeDouble
 import com.example.core.tr
 import kotlinx.coroutines.launch
 import com.example.data.AppUserEntity
@@ -94,8 +96,11 @@ fun CustomerCartCheckoutScreen(
 
     var deliveryOption by remember { mutableStateOf(DeliveryOptions.HOME_2KM) }
     var detectedDistanceKm by remember { mutableDoubleStateOf(-1.0) }
+    var manualKmText by remember { mutableStateOf("") }
     var isDetectingLocation by remember { mutableStateOf(false) }
     var locationMessage by remember { mutableStateOf<String?>(null) }
+    var locationNeedsSettings by remember { mutableStateOf(false) }
+    var locationNeedsGpsOn by remember { mutableStateOf(false) }
     var outsideDeliveryArea by remember { mutableStateOf(false) }
 
     var recipient by remember(user?.id) { mutableStateOf(user?.name ?: "") }
@@ -106,12 +111,48 @@ fun CustomerCartCheckoutScreen(
     var instructions by remember { mutableStateOf("") }
     var showConfirm by remember { mutableStateOf(false) }
 
+    fun applyDistanceKm(km: Double, sourceLabel: String) {
+        detectedDistanceKm = km
+        when {
+            km <= 2.0 -> {
+                deliveryOption = DeliveryOptions.HOME_2KM
+                outsideDeliveryArea = false
+                locationMessage = tr(
+                    lang,
+                    "$sourceLabel: ${LocationHelper.formatKm(km)} — ২ কিমি হোম ডেলিভারি (${formatBdt(settings.deliveryCharge2Km)}) নির্বাচিত।",
+                    "$sourceLabel: ${LocationHelper.formatKm(km)} — 2 KM Home Delivery (${formatBdt(settings.deliveryCharge2Km)}) selected.",
+                )
+            }
+            km <= 3.0 -> {
+                deliveryOption = DeliveryOptions.HOME_3KM
+                outsideDeliveryArea = false
+                locationMessage = tr(
+                    lang,
+                    "$sourceLabel: ${LocationHelper.formatKm(km)} — ৩ কিমি হোম ডেলিভারি (${formatBdt(settings.deliveryCharge3Km)}) নির্বাচিত।",
+                    "$sourceLabel: ${LocationHelper.formatKm(km)} — 3 KM Home Delivery (${formatBdt(settings.deliveryCharge3Km)}) selected.",
+                )
+            }
+            else -> {
+                deliveryOption = DeliveryOptions.STORE_PICKUP
+                outsideDeliveryArea = true
+                locationMessage = tr(
+                    lang,
+                    "$sourceLabel: ${LocationHelper.formatKm(km)} — ৩ কিমি ডেলিভারি এরিয়ার বাইরে। স্টোর পিকআপ (৳0) নির্বাচিত।",
+                    "$sourceLabel: ${LocationHelper.formatKm(km)} — Outside 3 KM delivery zone. Store Pickup (৳0) selected.",
+                )
+            }
+        }
+    }
+
     fun detectAndCalculateDistance() {
-        if (!hasStoreCoords) {
+        locationNeedsSettings = false
+        locationNeedsGpsOn = false
+        if (!LocationHelper.isLocationEnabled(context)) {
+            locationNeedsGpsOn = true
             locationMessage = tr(
                 lang,
-                "দোকানের GPS লোকেশন এখনো সেট করা হয়নি। নিচ থেকে ডেলিভারি অপশন নির্বাচন করুন।",
-                "Store GPS coordinates are not configured yet. Please select a delivery option below.",
+                "ফোনের GPS / Location বন্ধ আছে। চালু করুন অথবা নিচে ম্যানুয়ালি দূরত্ব/ঠিকানা লিখুন।",
+                "Phone GPS / Location is turned off. Turn it on or enter distance/address manually below.",
             )
             return
         }
@@ -120,40 +161,27 @@ fun CustomerCartCheckoutScreen(
         scope.launch {
             LocationHelper.getCurrentCoordinates(context)
                 .onSuccess { (lat, lng) ->
-                    val km = LocationHelper.distanceKm(lat, lng, settings.storeLat, settings.storeLng)
-                    detectedDistanceKm = km
-                    when {
-                        km <= 2.0 -> {
-                            deliveryOption = DeliveryOptions.HOME_2KM
-                            outsideDeliveryArea = false
-                            locationMessage = tr(
-                                lang,
-                                "দূরত্ব: ${LocationHelper.formatKm(km)} — ২ কিমি হোম ডেলিভারি (${formatBdt(settings.deliveryCharge2Km)}) স্বয়ংক্রিয়ভাবে নির্বাচিত।",
-                                "Distance: ${LocationHelper.formatKm(km)} — 2 KM Home Delivery (${formatBdt(settings.deliveryCharge2Km)}) auto-selected.",
-                            )
-                        }
-                        km <= 3.0 -> {
-                            deliveryOption = DeliveryOptions.HOME_3KM
-                            outsideDeliveryArea = false
-                            locationMessage = tr(
-                                lang,
-                                "দূরত্ব: ${LocationHelper.formatKm(km)} — ৩ কিমি হোম ডেলিভারি (${formatBdt(settings.deliveryCharge3Km)}) স্বয়ংক্রিয়ভাবে নির্বাচিত।",
-                                "Distance: ${LocationHelper.formatKm(km)} — 3 KM Home Delivery (${formatBdt(settings.deliveryCharge3Km)}) auto-selected.",
-                            )
-                        }
-                        else -> {
-                            deliveryOption = DeliveryOptions.STORE_PICKUP
-                            outsideDeliveryArea = true
-                            locationMessage = tr(
-                                lang,
-                                "দূরত্ব: ${LocationHelper.formatKm(km)} — ৩ কিমি হোম ডেলিভারি এরিয়ার বাইরে। স্টোর পিকআপ (৳0) নির্বাচিত হয়েছে।",
-                                "Distance: ${LocationHelper.formatKm(km)} — Outside 3 KM delivery zone. Store Pickup (৳0) selected.",
-                            )
-                        }
+                    // Reverse-geocode GPS into human-readable address when available
+                    val detected = LocationHelper.reverseGeocode(context, lat, lng)
+                    if (detected != null) {
+                        if (detected.fullAddress.isNotBlank()) fullAddress = detected.fullAddress
+                        if (detected.area.isNotBlank()) area = detected.area
+                        if (detected.district.isNotBlank()) district = detected.district
+                    }
+                    if (hasStoreCoords) {
+                        val km = LocationHelper.distanceKm(lat, lng, settings.storeLat, settings.storeLng)
+                        manualKmText = String.format(java.util.Locale.US, "%.2f", km)
+                        applyDistanceKm(km, tr(lang, "GPS দূরত্ব", "GPS distance"))
+                    } else {
+                        locationMessage = tr(
+                            lang,
+                            "GPS ঠিকানা শনাক্ত হয়েছে (${String.format(java.util.Locale.US, "%.4f, %.4f", lat, lng)})। দোকানের GPS সেট না থাকায় নিচে দূরত্ব (KM) বা ডেলিভারি অপশন ম্যানুয়ালি দিন।",
+                            "GPS address detected (${String.format(java.util.Locale.US, "%.4f, %.4f", lat, lng)}). Enter distance (KM) or pick a delivery option manually.",
+                        )
                     }
                 }
                 .onFailure {
-                    locationMessage = it.message ?: tr(lang, "লোকেশন শনাক্ত করা যায়নি", "Could not detect location")
+                    locationMessage = it.message ?: tr(lang, "লোকেশন শনাক্ত করা যায়নি — ম্যানুয়ালি লিখুন।", "Could not detect location — please enter manually.")
                 }
             isDetectingLocation = false
         }
@@ -162,8 +190,17 @@ fun CustomerCartCheckoutScreen(
     val locationPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
-        if (grants.values.any { it }) detectAndCalculateDistance()
-        else locationMessage = tr(lang, "লোকেশন অনুমতি দেওয়া হয়নি", "Location permission denied")
+        if (grants.values.any { it }) {
+            locationNeedsSettings = false
+            detectAndCalculateDistance()
+        } else {
+            locationNeedsSettings = true
+            locationMessage = tr(
+                lang,
+                "লোকেশন অনুমতি দেওয়া হয়নি। সেটিংস থেকে অনুমতি দিন অথবা ম্যানুয়ালি ঠিকানা ও দূরত্ব লিখুন।",
+                "Location permission denied. Open Settings to allow or enter address & KM manually.",
+            )
+        }
     }
 
     // Automatically detect distance once on checkout open if permission is already granted & store GPS is set
@@ -301,9 +338,43 @@ fun CustomerCartCheckoutScreen(
                         Icon(Icons.Outlined.MyLocation, null)
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            if (isDetectingLocation) tr(lang, "GPS দূরত্ব হিসাব হচ্ছে...", "Detecting location & KM...")
-                            else tr(lang, "আমার লোকেশন থেকে দোকানের দূরত্ব হিসাব করুন", "Auto-Detect Location & Distance (KM)"),
+                            if (isDetectingLocation) tr(lang, "GPS লোকেশন শনাক্ত হচ্ছে...", "Detecting GPS & address...")
+                            else tr(lang, "অটো GPS লোকেশন ও দূরত্ব (KM) নিন", "Auto-Detect GPS Address & KM"),
                         )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = manualKmText,
+                            onValueChange = { raw ->
+                                manualKmText = raw
+                                val km = raw.toSafeDouble()
+                                if (km != null && km >= 0.0) {
+                                    applyDistanceKm(km, tr(lang, "ম্যানুয়াল দূরত্ব", "Manual distance"))
+                                }
+                            },
+                            label = { Text(tr(lang, "ম্যানুয়াল দূরত্ব (KM)", "Manual Distance (KM)")) },
+                            placeholder = { Text("1.5") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f).testTag("manual_km_input"),
+                        )
+                    }
+                    if (locationNeedsGpsOn || locationNeedsSettings) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (locationNeedsGpsOn) {
+                                TextButton(onClick = { AppPermissionHelper.openLocationSettings(context) }) {
+                                    Text(tr(lang, "GPS চালু করুন", "Turn On GPS"))
+                                }
+                            }
+                            if (locationNeedsSettings) {
+                                TextButton(onClick = { AppPermissionHelper.openAppSettings(context) }) {
+                                    Text(tr(lang, "অ্যাপ সেটিংস খুলুন", "Open App Settings"))
+                                }
+                            }
+                        }
                     }
                     locationMessage?.let { msg ->
                         Surface(

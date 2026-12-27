@@ -54,6 +54,21 @@ fun String.toSafeDouble(): Double? = normalizeDigits(this).replace(",", "").toDo
 
 fun String.toSafeInt(): Int? = normalizeDigits(this).replace(",", "").toIntOrNull()
 
+/**
+ * Normalizes phone numbers (Bengali digits, spaces, dashes, +880/880 prefix)
+ * while leaving usernames/emails (e.g. "admin", "admin@gasmanager.bd") untouched.
+ */
+fun normalizePhoneOrId(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    if (trimmed.any { it.isLetter() || it == '@' }) return trimmed
+    val digits = normalizeDigits(trimmed).filter { it.isDigit() }
+    return when {
+        digits.startsWith("8801") && digits.length == 13 -> digits.removePrefix("88")
+        else -> digits.ifBlank { normalizeDigits(trimmed) }
+    }
+}
+
 fun formatDate(millis: Long): String =
     SimpleDateFormat("dd MMM yyyy", Locale.US).format(Date(millis))
 

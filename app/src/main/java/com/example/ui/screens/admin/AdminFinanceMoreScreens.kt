@@ -72,6 +72,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.core.AppPermissionHelper
 import com.example.core.LocalAppLanguage
 import com.example.core.LocationHelper
 import com.example.core.PairedPrinter
@@ -82,6 +83,11 @@ import com.example.core.roleLabel
 import com.example.core.toSafeDouble
 import com.example.core.toSafeInt
 import com.example.core.tr
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import com.example.ui.components.AppPermissionsCard
 import kotlinx.coroutines.launch
 import com.example.data.AppNotificationEntity
 import com.example.data.AppUserEntity
@@ -608,11 +614,14 @@ fun AdminSyncAuditNotificationsScreen(
             when (mode) {
                 "SYNC" -> {
                     item {
-                        val (label, color) = when (rtdbStatus) {
-                            com.example.data.RtdbStatus.CONNECTED -> tr(lang, "লাইভ সংযুক্ত", "Connected Live") to StatusSuccess
-                            com.example.data.RtdbStatus.CONNECTING -> tr(lang, "সংযুক্ত হচ্ছে", "Connecting") to StatusInfo
-                            com.example.data.RtdbStatus.OFFLINE -> tr(lang, "অফলাইন মোড", "Offline") to StatusWarning
-                            com.example.data.RtdbStatus.ERROR -> tr(lang, "সিঙ্ক ত্রুটি", "Sync Error") to StatusError
+                        val context = LocalContext.current
+                        val isInternetOn = AppPermissionHelper.isInternetAvailable(context)
+                        val (label, color) = when {
+                            !isInternetOn -> tr(lang, "ইন্টারনেট নেই", "No Internet") to StatusWarning
+                            rtdbStatus == com.example.data.RtdbStatus.CONNECTED -> tr(lang, "লাইভ সংযুক্ত", "Connected Live") to StatusSuccess
+                            rtdbStatus == com.example.data.RtdbStatus.CONNECTING -> tr(lang, "সংযুক্ত হচ্ছে", "Connecting") to StatusInfo
+                            rtdbStatus == com.example.data.RtdbStatus.OFFLINE -> tr(lang, "অফলাইন মোড", "Offline") to StatusWarning
+                            else -> tr(lang, "সিঙ্ক ত্রুটি", "Sync Error") to StatusError
                         }
                         Card(
                             shape = RoundedCornerShape(14.dp),
@@ -633,10 +642,54 @@ fun AdminSyncAuditNotificationsScreen(
                                         rtdbError,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = StatusError,
+                                        fontWeight = FontWeight.SemiBold,
                                     )
                                 }
                             }
                         }
+                        if (rtdbError?.contains("permission", ignoreCase = true) == true) {
+                            Spacer(Modifier.height(8.dp))
+                            val rulesSnippet = """
+{
+  "rules": {
+    "Gas Manager BD": {
+      ".read": true,
+      ".write": true
+    }
+  }
+}
+                            """.trimIndent()
+                            Card(
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f)),
+                            ) {
+                                Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        tr(lang, "Firebase RTDB Rules আপডেট করুন", "Update Firebase RTDB Rules"),
+                                        fontWeight = FontWeight.Bold,
+                                        color = StatusError,
+                                    )
+                                    Text(
+                                        tr(
+                                            lang,
+                                            "Firebase Console → Realtime Database → Rules এ গিয়ে নিচের কোডটি Publish করুন:",
+                                            "Open Firebase Console → Realtime Database → Rules and publish:",
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    Text(rulesSnippet, style = MaterialTheme.typography.labelSmall)
+                                    OutlinedButton(onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("Firebase Rules", rulesSnippet))
+                                        Toast.makeText(context, tr(lang, "Rules কপি হয়েছে", "Rules copied"), Toast.LENGTH_SHORT).show()
+                                    }) {
+                                        Text(tr(lang, "Rules কপি করুন", "Copy Rules"))
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        AppPermissionsCard(onRetrySync = onSyncNow)
                     }
                     if (syncQueue.isEmpty()) item { EmptyStateView(tr(lang, "কিউ খালি", "Queue is empty"), tr(lang, "সব লেনদেন লোকালি ও ক্লাউডে সিঙ্ক হচ্ছে", "All records sync with Firebase RTDB & Room")) }
                     items(syncQueue, key = { it.id }) { s ->
@@ -698,8 +751,9 @@ fun AdminSettingsScreen(
     var storeLat by remember(settings) { mutableStateOf(if (settings.storeLat != 0.0) settings.storeLat.toString() else "") }
     var storeLng by remember(settings) { mutableStateOf(if (settings.storeLng != 0.0) settings.storeLng.toString() else "") }
     var locMessage by remember { mutableStateOf<String?>(null) }
+    var locNeedsGpsOn by remember { mutableStateOf(false) }
+    var locNeedsSettings by remember { mutableStateOf(false) }
     var detectingLoc by remember { mutableStateOf(false) }
-    var deposit by remember(settings) { mutableStateOf(settings.defaultDepositAmount.toString()) }
     var prefix by remember(settings) { mutableStateOf(settings.invoicePrefix) }
     var printerWidth by remember(settings) { mutableStateOf(settings.printerWidthMm) }
     var printerName by remember(settings) { mutableStateOf(settings.printerName) }
@@ -707,6 +761,13 @@ fun AdminSettingsScreen(
     var printers by remember { mutableStateOf<List<PairedPrinter>>(emptyList()) }
 
     fun captureStoreGps() {
+        locNeedsGpsOn = false
+        locNeedsSettings = false
+        if (!LocationHelper.isLocationEnabled(context)) {
+            locNeedsGpsOn = true
+            locMessage = tr(lang, "ফোনের GPS বন্ধ আছে। চালু করুন অথবা নিচে Lat/Lng ম্যানুয়ালি লিখুন।", "Phone GPS is off. Turn it on or type Lat/Lng manually below.")
+            return
+        }
         detectingLoc = true
         locMessage = null
         scope.launch {
@@ -714,17 +775,27 @@ fun AdminSettingsScreen(
                 .onSuccess { (lat, lng) ->
                     storeLat = lat.toString()
                     storeLng = lng.toString()
-                    locMessage = tr(lang, "দোকানের লোকেশন শনাক্ত হয়েছে!", "Store GPS captured!")
+                    val detected = LocationHelper.reverseGeocode(context, lat, lng)
+                    if (detected != null && detected.fullAddress.isNotBlank() && address.isBlank()) {
+                        address = detected.fullAddress
+                    }
+                    locMessage = if (detected != null && detected.fullAddress.isNotBlank()) {
+                        tr(lang, "দোকানের GPS শনাক্ত হয়েছে: ${detected.fullAddress}", "Store GPS captured: ${detected.fullAddress}")
+                    } else {
+                        tr(lang, "দোকানের লোকেশন শনাক্ত হয়েছে!", "Store GPS captured!")
+                    }
                 }
-                .onFailure { locMessage = it.message ?: tr(lang, "লোকেশন পাওয়া যায়নি", "Failed to get GPS") }
+                .onFailure { locMessage = it.message ?: tr(lang, "লোকেশন পাওয়া যায়নি — ম্যানুয়ালি Lat/Lng লিখুন।", "Failed to get GPS — enter Lat/Lng manually.") }
             detectingLoc = false
         }
     }
 
     val locLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         if (result.values.any { it }) {
+            locNeedsSettings = false
             captureStoreGps()
         } else {
+            locNeedsSettings = true
             locMessage = tr(lang, "লোকেশন পারমিশন দেওয়া হয়নি", "Location permission denied")
         }
     }
@@ -776,6 +847,21 @@ fun AdminSettingsScreen(
             locMessage?.let {
                 Text(it, style = MaterialTheme.typography.labelSmall, color = BrandTeal)
             }
+            if (locNeedsGpsOn || locNeedsSettings) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (locNeedsGpsOn) {
+                        TextButton(onClick = { AppPermissionHelper.openLocationSettings(context) }) {
+                            Text(tr(lang, "GPS চালু করুন", "Turn On GPS"))
+                        }
+                    }
+                    if (locNeedsSettings) {
+                        TextButton(onClick = { AppPermissionHelper.openAppSettings(context) }) {
+                            Text(tr(lang, "অ্যাপ সেটিংস খুলুন", "Open App Settings"))
+                        }
+                    }
+                }
+            }
+            AppPermissionsCard()
             OutlinedTextField(prefix, { prefix = it }, label = { Text(tr(lang, "ইনভয়েস প্রিফিক্স", "Invoice Prefix")) }, modifier = Modifier.fillMaxWidth())
             HorizontalDivider()
             Text(tr(lang, "ব্লুটুথ থার্মাল প্রিন্টার", "Bluetooth Thermal Printer"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
@@ -816,7 +902,7 @@ fun AdminSettingsScreen(
                             deliveryCharge3Km = delivery3Km.toSafeDouble() ?: settings.deliveryCharge3Km,
                             storeLat = storeLat.toSafeDouble() ?: 0.0,
                             storeLng = storeLng.toSafeDouble() ?: 0.0,
-                            defaultDepositAmount = deposit.toSafeDouble() ?: settings.defaultDepositAmount,
+                            defaultDepositAmount = settings.defaultDepositAmount,
                             invoicePrefix = prefix.trim().ifBlank { "GMB" },
                             printerWidthMm = printerWidth,
                             printerName = printerName,

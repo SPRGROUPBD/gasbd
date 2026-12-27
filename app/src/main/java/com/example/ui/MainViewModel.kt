@@ -87,6 +87,10 @@ class MainViewModel(val repo: GasRepository) : ViewModel() {
     val rtdbStatus: StateFlow<RtdbStatus> = repo.rtdbStatus
     val rtdbError: StateFlow<String?> = repo.rtdbError
     val rtdbLastSyncAt: StateFlow<Long> = repo.rtdbLastSyncAt
+    val isInitialSyncing: StateFlow<Boolean> = repo.isInitialSyncing
+
+    private val _isAuthBusy = MutableStateFlow(false)
+    val isAuthBusy: StateFlow<Boolean> = _isAuthBusy.asStateFlow()
 
     private val _authError = MutableStateFlow<String?>(null)
     val authError: StateFlow<String?> = _authError.asStateFlow()
@@ -159,6 +163,10 @@ class MainViewModel(val repo: GasRepository) : ViewModel() {
     init {
         viewModelScope.launch {
             repo.ensureInitialized()
+            val savedUser = repo.restoreSessionUser()
+            if (savedUser != null) {
+                _currentUser.value = savedUser
+            }
             _initialized.value = true
         }
     }
@@ -204,36 +212,49 @@ class MainViewModel(val repo: GasRepository) : ViewModel() {
     }
 
     fun login(identifier: String, password: String) {
+        if (_isAuthBusy.value) return
         viewModelScope.launch {
+            _isAuthBusy.value = true
             _authError.value = null
-            repo.login(identifier, password)
-                .onSuccess { user ->
-                    _currentUser.value = user
-                    _showAuthModal.value = false
-                    // Keep customer cart when signing in from guest checkout; clear for staff roles
-                    if (user.role != UserRoles.CUSTOMER) {
-                        _cart.value = emptyList()
-                        _returnToCartAfterLogin.value = false
+            try {
+                repo.login(identifier, password)
+                    .onSuccess { user ->
+                        _currentUser.value = user
+                        _showAuthModal.value = false
+                        // Keep customer cart when signing in from guest checkout; clear for staff roles
+                        if (user.role != UserRoles.CUSTOMER) {
+                            _cart.value = emptyList()
+                            _returnToCartAfterLogin.value = false
+                        }
                     }
-                }
-                .onFailure { _authError.value = it.message ?: "Login failed" }
+                    .onFailure { _authError.value = it.message ?: "Login failed" }
+            } finally {
+                _isAuthBusy.value = false
+            }
         }
     }
 
     fun registerCustomer(name: String, phone: String, password: String, address: String) {
+        if (_isAuthBusy.value) return
         viewModelScope.launch {
+            _isAuthBusy.value = true
             _authError.value = null
-            repo.registerCustomer(name, phone, password, address)
-                .onSuccess { user ->
-                    _currentUser.value = user
-                    _showAuthModal.value = false
-                    _toastMessage.value = "স্বাগতম ${user.name}! অ্যাকাউন্ট তৈরি হয়েছে।"
-                }
-                .onFailure { _authError.value = it.message ?: "Registration failed" }
+            try {
+                repo.registerCustomer(name, phone, password, address)
+                    .onSuccess { user ->
+                        _currentUser.value = user
+                        _showAuthModal.value = false
+                        _toastMessage.value = "স্বাগতম ${user.name}! অ্যাকাউন্ট তৈরি হয়েছে।"
+                    }
+                    .onFailure { _authError.value = it.message ?: "Registration failed" }
+            } finally {
+                _isAuthBusy.value = false
+            }
         }
     }
 
     fun logout() {
+        repo.clearSession()
         _currentUser.value = null
         _cart.value = emptyList()
         _authError.value = null
@@ -370,6 +391,12 @@ class MainViewModel(val repo: GasRepository) : ViewModel() {
         viewModelScope.launch {
             repo.processPendingSyncQueue()
             _toastMessage.value = "Firebase RTDB (Gas Manager BD) সিঙ্ক সম্পন্ন!"
+        }
+    }
+
+    fun refreshCatalog() {
+        viewModelScope.launch {
+            repo.refreshFromServer()
         }
     }
 

@@ -17,8 +17,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.automirrored.outlined.Logout
@@ -64,6 +66,7 @@ import com.example.data.OnlineOrderEntity
 import com.example.data.OrderItemEntity
 import com.example.data.OrderStatuses
 import com.example.data.ShopSettingsEntity
+import com.example.ui.components.AppPermissionsCard
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.StatusPill
 import com.example.ui.components.orderStatusColor
@@ -249,7 +252,10 @@ fun CustomerProfileScreen(
     var showChangePass by remember { mutableStateOf(false) }
 
     Column(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(tr(lang, "প্রোফাইল", "Profile"), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
@@ -310,6 +316,8 @@ fun CustomerProfileScreen(
                 }
             }
         }
+
+        AppPermissionsCard()
 
         Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))) {
             Column(Modifier.fillMaxWidth().padding(14.dp)) {

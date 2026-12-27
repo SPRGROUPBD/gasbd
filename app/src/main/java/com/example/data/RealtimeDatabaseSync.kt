@@ -7,13 +7,28 @@ import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ValueEventListener
+import com.example.core.NetworkMonitor
+import com.example.core.normalizePhoneOrId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 enum class RtdbStatus {
     CONNECTING,
@@ -46,6 +61,27 @@ class RealtimeDatabaseSync(
     private val _lastSyncAt = MutableStateFlow(0L)
     val lastSyncAt: StateFlow<Long> = _lastSyncAt.asStateFlow()
 
+    private val _isInitialSyncing = MutableStateFlow(true)
+    val isInitialSyncing: StateFlow<Boolean> = _isInitialSyncing.asStateFlow()
+
+    private val pullInProgress = AtomicBoolean(false)
+    @Volatile private var lastPullAttemptAt = 0L
+    @Volatile private var networkMonitor: NetworkMonitor? = null
+
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .build()
+    }
+
+    fun attachNetworkMonitor(monitor: NetworkMonitor) {
+        networkMonitor = monitor
+        if (!monitor.refreshNow() && _lastSyncError.value?.contains("permission", ignoreCase = true) != true) {
+            _status.value = RtdbStatus.OFFLINE
+        }
+    }
+
     private val firebaseDb: FirebaseDatabase? = runCatching {
         FirebaseDatabase.getInstance(DATABASE_URL).also { instance ->
             runCatching { instance.setPersistenceEnabled(true) }
@@ -53,7 +89,8 @@ class RealtimeDatabaseSync(
     }.onFailure {
         Log.e(TAG, "Failed to initialize Firebase RTDB", it)
         _status.value = RtdbStatus.ERROR
-        _lastSyncError.value = it.message
+        _lastSyncError.value = it.message ?: "Firebase init failed"
+        _isInitialSyncing.value = false
     }.getOrNull()
 
     private val rootRef: DatabaseReference? = firebaseDb?.getReference(ROOT_FOLDER)
@@ -70,12 +107,21 @@ class RealtimeDatabaseSync(
         database.getReference(".info/connected").addValueEventListener(object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val connected = snapshot.getValue(Boolean::class.java) == true
-                if (_status.value != RtdbStatus.ERROR) {
-                    _status.value = if (connected) RtdbStatus.CONNECTED else RtdbStatus.OFFLINE
-                }
+                val isPermErr = _lastSyncError.value?.contains("permission", ignoreCase = true) == true
                 if (connected) {
+                    if (!isPermErr) {
+                        _lastSyncError.value = null
+                        _status.value = RtdbStatus.CONNECTED
+                    }
                     scope.launch {
                         runCatching { db.systemDao().markAllSynced() }
+                        if (db.productDao().count() == 0) {
+                            pullAllNow(force = false)
+                        }
+                    }
+                } else {
+                    if (!isPermErr && _status.value != RtdbStatus.ERROR) {
+                        _status.value = RtdbStatus.OFFLINE
                     }
                 }
             }
@@ -90,34 +136,7 @@ class RealtimeDatabaseSync(
         listenNode(root.child("settings")) { snap ->
             snap.child("default_shop").takeIf { it.exists() }?.let { s ->
                 val local = db.shopSettingsDao().getSettings()
-                db.shopSettingsDao().upsert(
-                    ShopSettingsEntity(
-                        shopId = s.str("shopId", "default_shop"),
-                        shopName = s.str("shopName", "গ্যাস ম্যানেজার বিডি"),
-                        shopNameEn = s.str("shopNameEn", "Gas Manager BD"),
-                        address = s.str("address", "মিরপুর ১০, ঢাকা-১২১৬, বাংলাদেশ"),
-                        phone = s.str("phone", "01700-000000"),
-                        supportPhone = s.str("supportPhone", "01700-000000"),
-                        serviceAreasCsv = s.str("serviceAreasCsv", "Mirpur,Pallabi,Kazipara,Shewrapara,Uttara,Dhanmondi"),
-                        deliveryCharge = s.dbl("deliveryCharge", 30.0),
-                        deliveryCharge2Km = s.dbl("deliveryCharge2Km", s.dbl("deliveryCharge", 30.0)),
-                        deliveryCharge3Km = s.dbl("deliveryCharge3Km", 50.0),
-                        storeLat = s.dbl("storeLat", 0.0),
-                        storeLng = s.dbl("storeLng", 0.0),
-                        minOrderQty = s.int("minOrderQty", 1),
-                        openingHours = s.str("openingHours", "8:00 AM - 10:00 PM"),
-                        defaultDepositAmount = s.dbl("defaultDepositAmount", 1400.0),
-                        cancellationPolicy = s.str("cancellationPolicy", ""),
-                        invoicePrefix = s.str("invoicePrefix", "GMB"),
-                        printerWidthMm = s.int("printerWidthMm", 58),
-                        printerName = s.str("printerName", ""),
-                        printerAddress = s.str("printerAddress", ""),
-                        offerBannerText = s.str("offerBannerText", ""),
-                        darkTheme = local?.darkTheme ?: s.bool("darkTheme", false),
-                        languageCode = local?.languageCode ?: s.str("languageCode", "bn"),
-                        updatedAt = s.lng("updatedAt", System.currentTimeMillis()),
-                    )
-                )
+                db.shopSettingsDao().upsert(s.toSettingsEntity(local))
             }
         }
 
@@ -125,25 +144,7 @@ class RealtimeDatabaseSync(
         listenChildren(
             ref = root.child("users"),
             onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                val phone = c.str("phone")
-                val hash = c.str("passwordHash")
-                if (id.isNotBlank() && phone.isNotBlank() && hash.isNotBlank()) {
-                    db.appUserDao().upsert(
-                        AppUserEntity(
-                            id = id,
-                            name = c.str("name"),
-                            phone = phone,
-                            email = c.str("email"),
-                            passwordHash = hash,
-                            role = c.str("role", UserRoles.CUSTOMER),
-                            permissionsCsv = c.str("permissionsCsv", "CUSTOMER"),
-                            address = c.str("address"),
-                            isActive = c.bool("isActive", true),
-                            createdAt = c.lng("createdAt", System.currentTimeMillis()),
-                        )
-                    )
-                }
+                c.toUserEntity()?.let { db.appUserDao().upsert(it) }
             },
             onRemove = { id ->
                 if (id != "user_owner_1") db.appUserDao().deleteById(id)
@@ -154,19 +155,7 @@ class RealtimeDatabaseSync(
         listenChildren(
             ref = root.child("brands"),
             onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                val name = c.str("name")
-                if (id.isNotBlank() && name.isNotBlank()) {
-                    db.brandDao().upsert(
-                        BrandEntity(
-                            id = id,
-                            name = name,
-                            colorHex = c.lng("colorHex", 0xFF0D9488),
-                            isActive = c.bool("isActive", true),
-                            createdAt = c.lng("createdAt", System.currentTimeMillis()),
-                        )
-                    )
-                }
+                c.toBrandEntity()?.let { db.brandDao().upsert(it) }
             },
             onRemove = { id -> db.brandDao().deleteById(id) },
         )
@@ -175,33 +164,7 @@ class RealtimeDatabaseSync(
         listenChildren(
             ref = root.child("products"),
             onUpsert = { c ->
-                val id = c.str("id", c.key ?: "")
-                if (id.isNotBlank()) {
-                    db.productDao().upsert(
-                        ProductEntity(
-                            id = id,
-                            brandId = c.str("brandId"),
-                            brandName = c.str("brandName"),
-                            name = c.str("name"),
-                            weightKg = c.int("weightKg", 12),
-                            purchasePrice = c.dbl("purchasePrice"),
-                            sellingPrice = c.dbl("sellingPrice"),
-                            newCylinderPrice = c.dbl("newCylinderPrice"),
-                            filledStock = c.int("filledStock"),
-                            emptyStock = c.int("emptyStock"),
-                            damagedStock = c.int("damagedStock"),
-                            reservedStock = c.int("reservedStock"),
-                            customerHeldStock = c.int("customerHeldStock"),
-                            lowStockAlert = c.int("lowStockAlert", 5),
-                            imageUrl = c.str("imageUrl"),
-                            localImageKey = c.str("localImageKey", "teal"),
-                            isOnlineAvailable = c.bool("isOnlineAvailable", true),
-                            isActive = c.bool("isActive", true),
-                            createdAt = c.lng("createdAt", System.currentTimeMillis()),
-                            updatedAt = c.lng("updatedAt", System.currentTimeMillis()),
-                        )
-                    )
-                }
+                c.toProductEntity()?.let { db.productDao().upsert(it) }
             },
             onRemove = { id -> db.productDao().deleteById(id) },
         )
@@ -646,12 +609,44 @@ class RealtimeDatabaseSync(
 
     fun pushUser(u: AppUserEntity) = push(
         "users", u.id,
-        mapOf(
-            "id" to u.id, "name" to u.name, "phone" to u.phone, "email" to u.email,
-            "passwordHash" to u.passwordHash, "role" to u.role, "permissionsCsv" to u.permissionsCsv,
-            "address" to u.address, "isActive" to u.isActive, "createdAt" to u.createdAt,
-        )
+        userToMap(u)
     )
+
+    private fun userToMap(u: AppUserEntity): Map<String, Any?> = mapOf(
+        "id" to u.id, "name" to u.name, "phone" to u.phone, "email" to u.email,
+        "passwordHash" to u.passwordHash, "role" to u.role, "permissionsCsv" to u.permissionsCsv,
+        "address" to u.address, "isActive" to u.isActive, "createdAt" to u.createdAt,
+    )
+
+    /**
+     * Writes a user record to Firebase RTDB and waits up to [timeoutMs] for confirmation.
+     * - Explicit Firebase errors (e.g. permission denied) return Result.failure immediately.
+     * - Timeouts (e.g. temporarily offline) return Result.success so Firebase persistence syncs later.
+     */
+    suspend fun pushUserAwait(u: AppUserEntity, timeoutMs: Long = 6000L): Result<Unit> {
+        val ref = rootRef?.child("users")?.child(u.id)
+            ?: return Result.failure(IllegalStateException("Firebase Database is not initialized"))
+        val outcome: Result<Unit>? = withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                ref.setValue(userToMap(u))
+                    .addOnSuccessListener {
+                        _lastSyncAt.value = System.currentTimeMillis()
+                        _lastSyncError.value = null
+                        _status.value = RtdbStatus.CONNECTED
+                        if (cont.isActive) cont.resume(Result.success(Unit))
+                    }
+                    .addOnFailureListener { e ->
+                        Log.w(TAG, "Push failed (users/${u.id}): ${e.message}")
+                        _lastSyncError.value = "Write failed (users): ${e.message}"
+                        if (e.message?.contains("permission", ignoreCase = true) == true) {
+                            _status.value = RtdbStatus.ERROR
+                        }
+                        if (cont.isActive) cont.resume(Result.failure(e))
+                    }
+            }
+        }
+        return outcome ?: Result.success(Unit)
+    }
 
     fun pushBrand(b: BrandEntity) = push(
         "brands", b.id,
@@ -838,13 +833,460 @@ class RealtimeDatabaseSync(
     )
 
     /**
-     * Brings Firebase RTDB online and ensures real-time listeners & keepSynced are active
-     * without ever auto-seeding or overwriting remote database records.
+     * Brings Firebase RTDB online, ensures real-time listeners & keepSynced are active,
+     * and runs a read-only server pull so freshly installed phones load products & users immediately.
      */
     fun refreshOnline() {
         runCatching { firebaseDb?.goOnline() }
         runCatching { rootRef?.keepSynced(true) }
         startRealtimeListeners()
+        val now = System.currentTimeMillis()
+        if (now - lastPullAttemptAt > 3000L) {
+            scope.launch { pullAllNow(force = false) }
+        }
+    }
+
+    /**
+     * Read-only one-shot pull of core catalog/auth nodes from Firebase RTDB into Room.
+     * Never writes or seeds anything back to Firebase.
+     */
+    suspend fun pullAllNow(force: Boolean = true) {
+        val monitor = networkMonitor
+        if (monitor != null && !monitor.refreshNow()) {
+            _status.value = RtdbStatus.OFFLINE
+            _lastSyncError.value = null
+            _isInitialSyncing.value = false
+            return
+        }
+        val root = rootRef
+        if (!pullInProgress.compareAndSet(false, true)) return
+        lastPullAttemptAt = System.currentTimeMillis()
+        if (db.productDao().count() == 0) {
+            _isInitialSyncing.value = true
+        }
+        try {
+            var anySuccess = false
+            var firstError: String? = null
+            var hasPermissionError = false
+
+            suspend fun syncNode(
+                node: String,
+                onSdkSnap: suspend (DataSnapshot) -> Unit,
+                onRestJson: suspend (JSONObject) -> Unit,
+            ) {
+                val sdkRes = if (root != null) {
+                    fetchSnapshot(root.child(node), timeoutMs = 6000L)
+                } else {
+                    Result.failure(IllegalStateException("Firebase SDK unavailable"))
+                }
+                if (sdkRes.isSuccess) {
+                    anySuccess = true
+                    runCatching { onSdkSnap(sdkRes.getOrThrow()) }
+                    return
+                }
+                val sdkErr = sdkRes.exceptionOrNull()?.message.orEmpty()
+                if (sdkErr.contains("permission", ignoreCase = true)) {
+                    hasPermissionError = true
+                    if (firstError == null) firstError = "$node: Permission denied"
+                    return
+                }
+                // Fallback to direct Firebase RTDB REST API when SDK WebSocket/cache stalls
+                val restRes = fetchNodeJsonRest(node)
+                restRes.onSuccess { json ->
+                    anySuccess = true
+                    if (json != null) runCatching { onRestJson(json) }
+                }.onFailure { re ->
+                    val rMsg = re.message.orEmpty()
+                    if (rMsg.contains("permission", ignoreCase = true) || rMsg.contains("401") || rMsg.contains("403")) {
+                        hasPermissionError = true
+                    }
+                    if (firstError == null) firstError = "$node: ${rMsg.ifBlank { sdkErr }}"
+                }
+            }
+
+            syncNode(
+                node = "settings",
+                onSdkSnap = { snap ->
+                    snap.child("default_shop").takeIf { it.exists() }?.let { s ->
+                        val local = db.shopSettingsDao().getSettings()
+                        db.shopSettingsDao().upsert(s.toSettingsEntity(local))
+                    }
+                },
+                onRestJson = { json ->
+                    json.optJSONObject("default_shop")?.let { s ->
+                        val local = db.shopSettingsDao().getSettings()
+                        db.shopSettingsDao().upsert(s.toSettingsEntity(local))
+                    }
+                },
+            )
+
+            coroutineScope {
+                val bJob = async {
+                    syncNode(
+                        node = "brands",
+                        onSdkSnap = { snap ->
+                            snap.children.forEach { c -> runCatching { c.toBrandEntity()?.let { db.brandDao().upsert(it) } } }
+                        },
+                        onRestJson = { json ->
+                            json.keys().forEach { k ->
+                                json.optJSONObject(k)?.let { obj ->
+                                    runCatching { obj.toBrandEntity(k)?.let { db.brandDao().upsert(it) } }
+                                }
+                            }
+                        },
+                    )
+                }
+                val pJob = async {
+                    syncNode(
+                        node = "products",
+                        onSdkSnap = { snap ->
+                            snap.children.forEach { c -> runCatching { c.toProductEntity()?.let { db.productDao().upsert(it) } } }
+                        },
+                        onRestJson = { json ->
+                            json.keys().forEach { k ->
+                                json.optJSONObject(k)?.let { obj ->
+                                    runCatching { obj.toProductEntity(k)?.let { db.productDao().upsert(it) } }
+                                }
+                            }
+                        },
+                    )
+                }
+                val uJob = async {
+                    syncNode(
+                        node = "users",
+                        onSdkSnap = { snap ->
+                            snap.children.forEach { c -> runCatching { c.toUserEntity()?.let { db.appUserDao().upsert(it) } } }
+                        },
+                        onRestJson = { json ->
+                            json.keys().forEach { k ->
+                                json.optJSONObject(k)?.let { obj ->
+                                    runCatching { obj.toUserEntity(k)?.let { db.appUserDao().upsert(it) } }
+                                }
+                            }
+                        },
+                    )
+                }
+                awaitAll(bJob, pJob, uJob)
+            }
+
+            if (anySuccess && firstError == null) {
+                _lastSyncAt.value = System.currentTimeMillis()
+                _lastSyncError.value = null
+                _status.value = RtdbStatus.CONNECTED
+            } else if (anySuccess && !hasPermissionError) {
+                _lastSyncAt.value = System.currentTimeMillis()
+                _lastSyncError.value = firstError
+                _status.value = RtdbStatus.CONNECTED
+            } else if (firstError != null) {
+                Log.w(TAG, "RTDB pull failed: $firstError")
+                _lastSyncError.value = if (hasPermissionError) {
+                    "Permission denied — Firebase RTDB rules block read/write under \"Gas Manager BD\"."
+                } else {
+                    firstError
+                }
+                _status.value = if (hasPermissionError) RtdbStatus.ERROR else {
+                    if (monitor?.refreshNow() == false) RtdbStatus.OFFLINE else RtdbStatus.ERROR
+                }
+            }
+        } finally {
+            _isInitialSyncing.value = false
+            pullInProgress.set(false)
+        }
+    }
+
+    /**
+     * Queries Firebase RTDB `users` directly (with REST fallback) to find an existing user by phone/email/ID,
+     * merges all fetched users into Room, and returns the matching user if found.
+     */
+    suspend fun fetchUserByIdentifier(rawIdentifier: String, normalizedIdentifier: String): AppUserEntity? {
+        val rawLower = rawIdentifier.trim().lowercase()
+        val normLower = normalizedIdentifier.trim().lowercase()
+        val root = rootRef
+
+        val users = mutableListOf<AppUserEntity>()
+        val sdkRes = if (root != null) fetchSnapshot(root.child("users"), timeoutMs = 6000L)
+        else Result.failure(IllegalStateException("Firebase unavailable"))
+
+        if (sdkRes.isSuccess) {
+            sdkRes.getOrThrow().children.forEach { c ->
+                runCatching { c.toUserEntity() }.getOrNull()?.let { users.add(it) }
+            }
+        } else {
+            val restRes = fetchNodeJsonRest("users")
+            restRes.onSuccess { json ->
+                json?.keys()?.forEach { k ->
+                    json.optJSONObject(k)?.let { obj ->
+                        runCatching { obj.toUserEntity(k) }.getOrNull()?.let { users.add(it) }
+                    }
+                }
+            }.onFailure { e ->
+                Log.w(TAG, "Remote user lookup failed: ${e.message}")
+                _lastSyncError.value = "users: ${e.message}"
+                if (e.message?.contains("permission", ignoreCase = true) == true ||
+                    e.message?.contains("401") == true || e.message?.contains("403") == true
+                ) {
+                    _status.value = RtdbStatus.ERROR
+                }
+                return null
+            }
+        }
+
+        var matched: AppUserEntity? = null
+        users.forEach { user ->
+            runCatching { db.appUserDao().upsert(user) }
+            val userPhoneRaw = user.phone.trim().lowercase()
+            val userPhoneNorm = normalizePhoneOrId(user.phone).lowercase()
+            val userEmail = user.email.trim().lowercase()
+            if (matched == null && (
+                    userPhoneRaw == rawLower ||
+                        userPhoneNorm == normLower ||
+                        (userEmail.isNotEmpty() && userEmail == rawLower)
+                    )
+            ) {
+                matched = user
+            }
+        }
+        return matched
+    }
+
+    suspend fun fetchUserById(userId: String): AppUserEntity? {
+        val root = rootRef
+        if (root != null) {
+            val snap = fetchSnapshot(root.child("users").child(userId), timeoutMs = 5000L).getOrNull()
+            if (snap != null && snap.exists()) {
+                val user = runCatching { snap.toUserEntity() }.getOrNull()
+                if (user != null) {
+                    runCatching { db.appUserDao().upsert(user) }
+                    return user
+                }
+            }
+        }
+        val json = fetchNodeJsonRest("users/$userId").getOrNull() ?: return null
+        val user = runCatching { json.toUserEntity(userId) }.getOrNull() ?: return null
+        runCatching { db.appUserDao().upsert(user) }
+        return user
+    }
+
+    private suspend fun fetchNodeJsonRest(nodePath: String): Result<JSONObject?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val encodedRoot = URLEncoder.encode(ROOT_FOLDER, "UTF-8").replace("+", "%20")
+            val encodedPath = nodePath.split("/").joinToString("/") {
+                URLEncoder.encode(it, "UTF-8").replace("+", "%20")
+            }
+            val url = "$DATABASE_URL/$encodedRoot/$encodedPath.json"
+            val req = Request.Builder().url(url).get().build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    if (resp.code == 401 || resp.code == 403) {
+                        error("Permission denied (HTTP ${resp.code})")
+                    }
+                    error("HTTP ${resp.code}")
+                }
+                val body = resp.body?.string()?.trim().orEmpty()
+                if (body.isEmpty() || body == "null") null else JSONObject(body)
+            }
+        }
+    }
+
+    private suspend fun fetchSnapshot(ref: DatabaseReference, timeoutMs: Long = 10000L): Result<DataSnapshot> {
+        val result: Result<DataSnapshot>? = withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                ref.get()
+                    .addOnSuccessListener { snap ->
+                        if (cont.isActive) cont.resume(Result.success(snap))
+                    }
+                    .addOnFailureListener { e ->
+                        if (cont.isActive) cont.resume(Result.failure(e))
+                    }
+            }
+        }
+        return result ?: Result.failure(IllegalStateException("Network timeout (${ref.key})"))
+    }
+
+    // ---- Shared JSON Mappers (REST fallback) ----
+
+    private fun JSONObject.toSettingsEntity(local: ShopSettingsEntity?): ShopSettingsEntity =
+        ShopSettingsEntity(
+            shopId = optString("shopId", "default_shop").ifBlank { "default_shop" },
+            shopName = optString("shopName", "গ্যাস ম্যানেজার বিডি"),
+            shopNameEn = optString("shopNameEn", "Gas Manager BD"),
+            address = optString("address", "মিরপুর ১০, ঢাকা-১২১৬, বাংলাদেশ"),
+            phone = optString("phone", "01700-000000"),
+            supportPhone = optString("supportPhone", "01700-000000"),
+            serviceAreasCsv = optString("serviceAreasCsv", "Mirpur,Pallabi,Kazipara,Shewrapara,Uttara,Dhanmondi"),
+            deliveryCharge = optDouble("deliveryCharge", 30.0),
+            deliveryCharge2Km = optDouble("deliveryCharge2Km", optDouble("deliveryCharge", 30.0)),
+            deliveryCharge3Km = optDouble("deliveryCharge3Km", 50.0),
+            storeLat = optDouble("storeLat", 0.0),
+            storeLng = optDouble("storeLng", 0.0),
+            minOrderQty = optInt("minOrderQty", 1),
+            openingHours = optString("openingHours", "8:00 AM - 10:00 PM"),
+            defaultDepositAmount = optDouble("defaultDepositAmount", 1400.0),
+            cancellationPolicy = optString("cancellationPolicy", ""),
+            invoicePrefix = optString("invoicePrefix", "GMB"),
+            printerWidthMm = optInt("printerWidthMm", 58),
+            printerName = optString("printerName", ""),
+            printerAddress = optString("printerAddress", ""),
+            offerBannerText = optString("offerBannerText", ""),
+            darkTheme = local?.darkTheme ?: optBoolean("darkTheme", false),
+            languageCode = local?.languageCode ?: optString("languageCode", "bn"),
+            updatedAt = optLong("updatedAt", System.currentTimeMillis()),
+        )
+
+    private fun JSONObject.toUserEntity(fallbackKey: String): AppUserEntity? {
+        val id = optString("id", fallbackKey).trim().ifBlank { fallbackKey.trim() }
+        val phone = optString("phone").trim()
+        val hash = optString("passwordHash").trim()
+        if (id.isBlank() || phone.isBlank() || hash.isBlank()) return null
+        return AppUserEntity(
+            id = id,
+            name = optString("name"),
+            phone = phone,
+            email = optString("email"),
+            passwordHash = hash,
+            role = optString("role", UserRoles.CUSTOMER),
+            permissionsCsv = optString("permissionsCsv", "CUSTOMER"),
+            address = optString("address"),
+            isActive = optBool("isActive", true),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toBrandEntity(fallbackKey: String): BrandEntity? {
+        val id = optString("id", fallbackKey).trim().ifBlank { fallbackKey.trim() }
+        val name = optString("name").trim()
+        if (id.isBlank() || name.isBlank()) return null
+        return BrandEntity(
+            id = id,
+            name = name,
+            colorHex = optLong("colorHex", 0xFF0D9488),
+            isActive = optBool("isActive", true),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.toProductEntity(fallbackKey: String): ProductEntity? {
+        val id = optString("id", fallbackKey).trim().ifBlank { fallbackKey.trim() }
+        if (id.isBlank()) return null
+        return ProductEntity(
+            id = id,
+            brandId = optString("brandId"),
+            brandName = optString("brandName"),
+            name = optString("name"),
+            weightKg = optInt("weightKg", 12),
+            purchasePrice = optDouble("purchasePrice", 0.0),
+            sellingPrice = optDouble("sellingPrice", 0.0),
+            newCylinderPrice = optDouble("newCylinderPrice", 0.0),
+            filledStock = optInt("filledStock", 0),
+            emptyStock = optInt("emptyStock", 0),
+            damagedStock = optInt("damagedStock", 0),
+            reservedStock = optInt("reservedStock", 0),
+            customerHeldStock = optInt("customerHeldStock", 0),
+            lowStockAlert = optInt("lowStockAlert", 5),
+            imageUrl = optString("imageUrl"),
+            localImageKey = optString("localImageKey", "teal"),
+            isOnlineAvailable = optBool("isOnlineAvailable", true),
+            isActive = optBool("isActive", true),
+            createdAt = optLong("createdAt", System.currentTimeMillis()),
+            updatedAt = optLong("updatedAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun JSONObject.optBool(key: String, default: Boolean): Boolean =
+        when (val v = opt(key)) {
+            is Boolean -> v
+            is Number -> v.toInt() != 0
+            is String -> v.equals("true", ignoreCase = true) || v == "1"
+            else -> default
+        }
+
+    // ---- Shared Snapshot Mappers ----
+
+    private fun DataSnapshot.toSettingsEntity(local: ShopSettingsEntity?): ShopSettingsEntity =
+        ShopSettingsEntity(
+            shopId = str("shopId", "default_shop"),
+            shopName = str("shopName", "গ্যাস ম্যানেজার বিডি"),
+            shopNameEn = str("shopNameEn", "Gas Manager BD"),
+            address = str("address", "মিরপুর ১০, ঢাকা-১২১৬, বাংলাদেশ"),
+            phone = str("phone", "01700-000000"),
+            supportPhone = str("supportPhone", "01700-000000"),
+            serviceAreasCsv = str("serviceAreasCsv", "Mirpur,Pallabi,Kazipara,Shewrapara,Uttara,Dhanmondi"),
+            deliveryCharge = dbl("deliveryCharge", 30.0),
+            deliveryCharge2Km = dbl("deliveryCharge2Km", dbl("deliveryCharge", 30.0)),
+            deliveryCharge3Km = dbl("deliveryCharge3Km", 50.0),
+            storeLat = dbl("storeLat", 0.0),
+            storeLng = dbl("storeLng", 0.0),
+            minOrderQty = int("minOrderQty", 1),
+            openingHours = str("openingHours", "8:00 AM - 10:00 PM"),
+            defaultDepositAmount = dbl("defaultDepositAmount", 1400.0),
+            cancellationPolicy = str("cancellationPolicy", ""),
+            invoicePrefix = str("invoicePrefix", "GMB"),
+            printerWidthMm = int("printerWidthMm", 58),
+            printerName = str("printerName", ""),
+            printerAddress = str("printerAddress", ""),
+            offerBannerText = str("offerBannerText", ""),
+            darkTheme = local?.darkTheme ?: bool("darkTheme", false),
+            languageCode = local?.languageCode ?: str("languageCode", "bn"),
+            updatedAt = lng("updatedAt", System.currentTimeMillis()),
+        )
+
+    private fun DataSnapshot.toUserEntity(): AppUserEntity? {
+        val id = str("id", key ?: "").trim()
+        val phone = str("phone").trim()
+        val hash = str("passwordHash").trim()
+        if (id.isBlank() || phone.isBlank() || hash.isBlank()) return null
+        return AppUserEntity(
+            id = id,
+            name = str("name"),
+            phone = phone,
+            email = str("email"),
+            passwordHash = hash,
+            role = str("role", UserRoles.CUSTOMER),
+            permissionsCsv = str("permissionsCsv", "CUSTOMER"),
+            address = str("address"),
+            isActive = bool("isActive", true),
+            createdAt = lng("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toBrandEntity(): BrandEntity? {
+        val id = str("id", key ?: "").trim()
+        val name = str("name").trim()
+        if (id.isBlank() || name.isBlank()) return null
+        return BrandEntity(
+            id = id,
+            name = name,
+            colorHex = lng("colorHex", 0xFF0D9488),
+            isActive = bool("isActive", true),
+            createdAt = lng("createdAt", System.currentTimeMillis()),
+        )
+    }
+
+    private fun DataSnapshot.toProductEntity(): ProductEntity? {
+        val id = str("id", key ?: "").trim()
+        if (id.isBlank()) return null
+        return ProductEntity(
+            id = id,
+            brandId = str("brandId"),
+            brandName = str("brandName"),
+            name = str("name"),
+            weightKg = int("weightKg", 12),
+            purchasePrice = dbl("purchasePrice"),
+            sellingPrice = dbl("sellingPrice"),
+            newCylinderPrice = dbl("newCylinderPrice"),
+            filledStock = int("filledStock"),
+            emptyStock = int("emptyStock"),
+            damagedStock = int("damagedStock"),
+            reservedStock = int("reservedStock"),
+            customerHeldStock = int("customerHeldStock"),
+            lowStockAlert = int("lowStockAlert", 5),
+            imageUrl = str("imageUrl"),
+            localImageKey = str("localImageKey", "teal"),
+            isOnlineAvailable = bool("isOnlineAvailable", true),
+            isActive = bool("isActive", true),
+            createdAt = lng("createdAt", System.currentTimeMillis()),
+            updatedAt = lng("updatedAt", System.currentTimeMillis()),
+        )
     }
 
     // Safe Firebase snapshot primitive extractors (avoids Long/Double/Int cast crashes)
@@ -875,7 +1317,8 @@ class RealtimeDatabaseSync(
     private fun DataSnapshot.bool(key: String, default: Boolean = false): Boolean =
         when (val v = child(key).value) {
             is Boolean -> v
-            is String -> v.equals("true", ignoreCase = true)
+            is Number -> v.toInt() != 0
+            is String -> v.equals("true", ignoreCase = true) || v == "1"
             else -> default
         }
 }

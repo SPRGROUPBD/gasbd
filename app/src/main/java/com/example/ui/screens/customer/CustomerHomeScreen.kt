@@ -24,11 +24,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.outlined.AddShoppingCart
 import androidx.compose.material.icons.outlined.Call
+import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.LocalShipping
 import androidx.compose.material.icons.outlined.PropaneTank
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -36,6 +39,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,12 +61,14 @@ import com.example.core.LocalAppLanguage
 import com.example.core.formatBdt
 import com.example.core.tr
 import com.example.data.ProductEntity
+import com.example.data.RtdbStatus
 import com.example.data.ShopSettingsEntity
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.ProductThumbnail
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.BrandEmerald
 import com.example.ui.theme.BrandTeal
+import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusSuccess
 import com.example.ui.theme.StatusWarning
 
@@ -73,13 +79,18 @@ fun CustomerHomeScreen(
     onAddToCart: (ProductEntity, isNewCylinder: Boolean) -> Unit,
     isGuest: Boolean = false,
     onSignInClick: () -> Unit = {},
+    isInitialSyncing: Boolean = false,
+    rtdbStatus: RtdbStatus = RtdbStatus.CONNECTED,
+    rtdbError: String? = null,
+    onRefresh: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val lang = LocalAppLanguage.current
     var selectedBrand by remember { mutableStateOf("ALL") }
     var selectedWeight by remember { mutableStateOf(0) }
 
-    val availableProducts = remember(products) { products.filter { it.isActive && it.isOnlineAvailable && it.availableOnlineStock > 0 } }
+    // Show all active online products even when stock is 0 (marked Out of Stock) so newly added products never vanish.
+    val availableProducts = remember(products) { products.filter { it.isActive && it.isOnlineAvailable } }
     val brands = remember(availableProducts) { listOf("ALL") + availableProducts.map { it.brandName }.distinct() }
     val weights = remember(availableProducts) { listOf(0) + availableProducts.map { it.weightKg }.distinct().sorted() }
 
@@ -202,16 +213,76 @@ fun CustomerHomeScreen(
             }
         }
 
-        if (filtered.isEmpty()) {
+        if (rtdbStatus == RtdbStatus.ERROR && !rtdbError.isNullOrBlank()) {
             item {
-                EmptyStateView(
-                    tr(lang, "এখনো কোনো পণ্য যোগ করা হয়নি", "No products listed yet"),
-                    tr(lang, "দোকান মালিক পণ্য যোগ করলে সাথে সাথে এখানে দেখা যাবে", "Products added by the shop owner will appear here in real time"),
-                    Icons.Outlined.PropaneTank,
-                )
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = StatusError.copy(alpha = 0.12f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Outlined.CloudOff, null, tint = StatusError)
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                tr(lang, "সার্ভার থেকে পণ্য আনতে সমস্যা হয়েছে", "Could not sync products from server"),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Bold,
+                                color = StatusError,
+                            )
+                            Text(rtdbError, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        TextButton(onClick = onRefresh) {
+                            Text(tr(lang, "আবার চেষ্টা", "Retry"))
+                        }
+                    }
+                }
+            }
+        }
+
+        if (isInitialSyncing && availableProducts.isEmpty()) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator()
+                        Text(
+                            tr(lang, "পণ্য লোড হচ্ছে...", "Loading products..."),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        } else if (filtered.isEmpty()) {
+            item {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                    EmptyStateView(
+                        tr(lang, "এখনো কোনো পণ্য যোগ করা হয়নি", "No products listed yet"),
+                        tr(lang, "দোকান মালিক পণ্য যোগ করলে সাথে সাথে এখানে দেখা যাবে", "Products added by the shop owner will appear here in real time"),
+                        Icons.Outlined.PropaneTank,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = onRefresh, modifier = Modifier.testTag("home_refresh_products_btn")) {
+                        Icon(Icons.Outlined.Refresh, null)
+                        Spacer(Modifier.width(6.dp))
+                        Text(tr(lang, "পুনরায় লোড করুন", "Refresh Products"))
+                    }
+                }
             }
         } else {
             items(filtered, key = { it.id }) { p ->
+                val inStock = p.availableOnlineStock > 0
                 Card(
                     shape = RoundedCornerShape(18.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -237,8 +308,16 @@ fun CustomerHomeScreen(
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
                                 StatusPill(
-                                    tr(lang, "স্টকে আছে: ${p.availableOnlineStock}", "In Stock: ${p.availableOnlineStock}"),
-                                    if (p.availableOnlineStock <= p.lowStockAlert) StatusWarning else StatusSuccess,
+                                    if (inStock) {
+                                        tr(lang, "স্টকে আছে: ${p.availableOnlineStock}", "In Stock: ${p.availableOnlineStock}")
+                                    } else {
+                                        tr(lang, "স্টক শেষ", "Out of Stock")
+                                    },
+                                    when {
+                                        !inStock -> StatusError
+                                        p.availableOnlineStock <= p.lowStockAlert -> StatusWarning
+                                        else -> StatusSuccess
+                                    },
                                 )
                             }
                         }
@@ -262,6 +341,7 @@ fun CustomerHomeScreen(
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 onClick = { onAddToCart(p, false) },
+                                enabled = inStock,
                                 modifier = Modifier.weight(1f).testTag("order_exchange_${p.id}"),
                                 shape = RoundedCornerShape(12.dp),
                             ) {
@@ -271,6 +351,7 @@ fun CustomerHomeScreen(
                             }
                             OutlinedButton(
                                 onClick = { onAddToCart(p, true) },
+                                enabled = inStock,
                                 modifier = Modifier.weight(1f).testTag("order_new_${p.id}"),
                                 shape = RoundedCornerShape(12.dp),
                             ) {

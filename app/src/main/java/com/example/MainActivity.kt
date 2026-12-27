@@ -1,10 +1,15 @@
 package com.example
 
+import android.Manifest
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -52,6 +57,7 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.core.AppLanguage
+import com.example.core.AppPermissionHelper
 import com.example.core.InvoiceData
 import com.example.core.LocalAppLanguage
 import com.example.core.tr
@@ -109,6 +115,8 @@ private fun GasManagerRoot(vm: MainViewModel) {
     val showAuthModal by vm.showAuthModal.collectAsStateWithLifecycle()
     val rtdbStatus by vm.rtdbStatus.collectAsStateWithLifecycle()
     val rtdbError by vm.rtdbError.collectAsStateWithLifecycle()
+    val isInitialSyncing by vm.isInitialSyncing.collectAsStateWithLifecycle()
+    val isAuthBusy by vm.isAuthBusy.collectAsStateWithLifecycle()
     val authError by vm.authError.collectAsStateWithLifecycle()
     val toastMessage by vm.toastMessage.collectAsStateWithLifecycle()
 
@@ -138,6 +146,17 @@ private fun GasManagerRoot(vm: MainViewModel) {
     val lang = if (settings.languageCode == AppLanguage.ENGLISH.code) AppLanguage.ENGLISH else AppLanguage.BENGALI
     val snackbarHostState = remember { SnackbarHostState() }
     var previewInvoice by remember { mutableStateOf<InvoiceData?>(null) }
+
+    val context = LocalContext.current
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* handled smoothly by AppPermissionsCard status */ }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !AppPermissionHelper.hasNotificationPermission(context)) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     LaunchedEffect(toastMessage) {
         toastMessage?.let {
@@ -172,6 +191,7 @@ private fun GasManagerRoot(vm: MainViewModel) {
                             onResetPassword = vm::resetPassword,
                             onClearError = vm::clearAuthError,
                             onBackToStore = vm::closeAuthModal,
+                            isAuthBusy = isAuthBusy,
                         )
                     }
                 }
@@ -235,6 +255,10 @@ private fun GasManagerRoot(vm: MainViewModel) {
                                 onAddToCart = vm::addToCart,
                                 isGuest = user == null,
                                 onSignInClick = { vm.openAuthModal(returnToCart = false) },
+                                isInitialSyncing = isInitialSyncing,
+                                rtdbStatus = rtdbStatus,
+                                rtdbError = rtdbError,
+                                onRefresh = vm::refreshCatalog,
                             )
                             1 -> CustomerCartCheckoutScreen(
                                 user = user,

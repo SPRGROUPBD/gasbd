@@ -32,6 +32,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -79,6 +80,7 @@ fun AuthScreen(
     onResetPassword: (String, String, (Boolean) -> Unit) -> Unit,
     onClearError: () -> Unit,
     onBackToStore: (() -> Unit)? = null,
+    isAuthBusy: Boolean = false,
 ) {
     val lang = LocalAppLanguage.current
     var mode by remember { mutableIntStateOf(0) } // 0 = Login, 1 = Customer Registration
@@ -273,9 +275,18 @@ fun AuthScreen(
                         }
                         Button(
                             onClick = { onLogin(identifier, password) },
+                            enabled = !isAuthBusy,
                             modifier = Modifier.fillMaxWidth().height(50.dp).testTag("login_submit_button"),
                             shape = RoundedCornerShape(14.dp),
                         ) {
+                            if (isAuthBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            }
                             Text(tr(lang, "লগইন করুন", "Sign In"), fontWeight = FontWeight.Bold)
                         }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -291,7 +302,7 @@ fun AuthScreen(
                         )
                         OutlinedTextField(
                             value = regName,
-                            onValueChange = { regName = it },
+                            onValueChange = { regName = it; onClearError() },
                             label = { Text(tr(lang, "পূর্ণ নাম", "Full Name")) },
                             leadingIcon = { Icon(Icons.Outlined.Person, null) },
                             singleLine = true,
@@ -299,7 +310,7 @@ fun AuthScreen(
                         )
                         OutlinedTextField(
                             value = regPhone,
-                            onValueChange = { regPhone = it },
+                            onValueChange = { regPhone = it; onClearError() },
                             label = { Text(tr(lang, "মোবাইল নম্বর (01XXXXXXXXX)", "Mobile Number")) },
                             leadingIcon = { Icon(Icons.Outlined.Phone, null) },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
@@ -308,14 +319,14 @@ fun AuthScreen(
                         )
                         OutlinedTextField(
                             value = regAddress,
-                            onValueChange = { regAddress = it },
+                            onValueChange = { regAddress = it; onClearError() },
                             label = { Text(tr(lang, "ডেলিভারি ঠিকানা", "Delivery Address")) },
                             maxLines = 2,
                             modifier = Modifier.fillMaxWidth().testTag("reg_address_input"),
                         )
                         OutlinedTextField(
                             value = regPin,
-                            onValueChange = { regPin = it },
+                            onValueChange = { regPin = it; onClearError() },
                             label = { Text(tr(lang, "পিন সেট করুন (কমপক্ষে ৪ অক্ষর)", "Set PIN (min 4 chars)")) },
                             leadingIcon = { Icon(Icons.Outlined.Lock, null) },
                             visualTransformation = PasswordVisualTransformation(),
@@ -323,13 +334,35 @@ fun AuthScreen(
                             modifier = Modifier.fillMaxWidth().testTag("reg_pin_input"),
                         )
                         if (!authError.isNullOrBlank()) {
-                            Text(authError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(authError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                                if (authError.contains("already registered", ignoreCase = true) || authError.contains("আগেই নিবন্ধিত")) {
+                                    TextButton(
+                                        onClick = {
+                                            identifier = regPhone.trim()
+                                            mode = 0
+                                            onClearError()
+                                        },
+                                    ) {
+                                        Text(tr(lang, "এই নম্বর দিয়ে লগইন করুন →", "Sign in with this number →"))
+                                    }
+                                }
+                            }
                         }
                         Button(
                             onClick = { onRegisterCustomer(regName, regPhone, regPin, regAddress) },
+                            enabled = !isAuthBusy,
                             modifier = Modifier.fillMaxWidth().height(50.dp).testTag("reg_submit_button"),
                             shape = RoundedCornerShape(14.dp),
                         ) {
+                            if (isAuthBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            }
                             Text(tr(lang, "অ্যাকাউন্ট তৈরি করুন", "Create Account"), fontWeight = FontWeight.Bold)
                         }
                     }

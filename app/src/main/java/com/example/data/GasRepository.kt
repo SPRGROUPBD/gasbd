@@ -2,6 +2,8 @@ package com.example.data
 
 import android.content.SharedPreferences
 import androidx.room.withTransaction
+import com.example.core.normalizeDigits
+import com.example.core.normalizePhoneOrId
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import java.util.UUID
@@ -10,10 +12,15 @@ class GasRepository(
     private val db: AppDatabase,
     private val prefs: SharedPreferences? = null,
 ) {
+    companion object {
+        private const val PREF_SESSION_USER_ID = "session_user_id"
+    }
+
     val rtdb = RealtimeDatabaseSync(db)
     val rtdbStatus: StateFlow<RtdbStatus> = rtdb.status
     val rtdbError: StateFlow<String?> = rtdb.lastSyncError
     val rtdbLastSyncAt: StateFlow<Long> = rtdb.lastSyncAt
+    val isInitialSyncing: StateFlow<Boolean> = rtdb.isInitialSyncing
 
     private val settingsDao = db.shopSettingsDao()
     private val userDao = db.appUserDao()
@@ -90,19 +97,64 @@ class GasRepository(
 
     // ---- Auth & Users ----
 
+    fun saveSessionUser(userId: String) {
+        prefs?.edit()?.putString(PREF_SESSION_USER_ID, userId)?.apply()
+    }
+
+    fun clearSession() {
+        prefs?.edit()?.remove(PREF_SESSION_USER_ID)?.apply()
+    }
+
+    suspend fun restoreSessionUser(): AppUserEntity? {
+        val savedId = prefs?.getString(PREF_SESSION_USER_ID, null)?.trim()
+        if (savedId.isNullOrEmpty()) return null
+        val local = userDao.findById(savedId)
+        if (local != null && local.isActive) return local
+        if (savedId == "user_owner_1") return null
+        val remote = rtdb.fetchUserById(savedId)
+        return if (remote != null && remote.isActive) remote else null
+    }
+
     suspend fun login(identifier: String, password: String): Result<AppUserEntity> {
-        val cleaned = identifier.trim()
-        if (cleaned.isEmpty() || password.isEmpty()) {
-            return Result.failure(IllegalArgumentException("Phone/email and password required"))
+        val raw = identifier.trim()
+        val normalized = normalizePhoneOrId(raw)
+        val rawPass = password
+        val cleanPass = normalizeDigits(password).trim()
+        if (raw.isEmpty() || rawPass.isEmpty()) {
+            return Result.failure(IllegalArgumentException("মোবাইল/আইডি ও পাসওয়ার্ড দিন / Phone/ID and password required"))
         }
-        val user = userDao.findByPhone(cleaned) ?: userDao.findByEmail(cleaned)
-            ?: return Result.failure(IllegalArgumentException("Account not found"))
+        var user = userDao.findByPhone(normalized)
+            ?: userDao.findByPhone(raw)
+            ?: userDao.findByEmail(raw)
+            ?: userDao.getAll().firstOrNull {
+                normalizePhoneOrId(it.phone).equals(normalized, ignoreCase = true) ||
+                    (it.email.isNotBlank() && it.email.equals(raw, ignoreCase = true))
+            }
+
+        // If not yet in local Room cache (e.g. fresh install or registered on another phone), query Firebase directly
+        if (user == null) {
+            user = rtdb.fetchUserByIdentifier(raw, normalized)
+        }
+
+        if (user == null) {
+            val rtdbErr = rtdb.lastSyncError.value
+            val msg = if (!rtdbErr.isNullOrBlank() && rtdb.status.value == RtdbStatus.ERROR) {
+                "অ্যাকাউন্ট পাওয়া যায়নি (সার্ভার ত্রুটি: $rtdbErr)"
+            } else {
+                "অ্যাকাউন্ট পাওয়া যায়নি / Account not found"
+            }
+            return Result.failure(IllegalArgumentException(msg))
+        }
         if (!user.isActive) {
-            return Result.failure(IllegalStateException("Account is deactivated"))
+            return Result.failure(IllegalStateException("অ্যাকাউন্ট নিষ্ক্রিয় করা হয়েছে / Account is deactivated"))
         }
-        if (!PasswordHasher.verify(password, user.passwordHash)) {
-            return Result.failure(IllegalArgumentException("Invalid password or PIN"))
+        val passOk = PasswordHasher.verify(rawPass, user.passwordHash) ||
+            PasswordHasher.verify(rawPass.trim(), user.passwordHash) ||
+            PasswordHasher.verify(cleanPass, user.passwordHash)
+        if (!passOk) {
+            return Result.failure(IllegalArgumentException("পাসওয়ার্ড বা পিন ভুল / Invalid password or PIN"))
         }
+        saveSessionUser(user.id)
         return Result.success(user)
     }
 
@@ -112,22 +164,33 @@ class GasRepository(
         password: String,
         address: String,
     ): Result<AppUserEntity> = runCatching {
-        require(name.isNotBlank()) { "Name required" }
-        require(phone.trim().length >= 10) { "Valid mobile number required" }
-        require(password.length >= 4) { "PIN must be at least 4 characters" }
-        val cleanPhone = phone.trim()
-        if (userDao.findByPhone(cleanPhone) != null) {
-            error("Mobile number already registered")
+        val cleanName = name.trim()
+        val cleanPhone = normalizePhoneOrId(phone)
+        val cleanPin = normalizeDigits(password).trim()
+        val cleanAddress = address.trim()
+        require(cleanName.isNotBlank()) { "নাম লিখুন / Name required" }
+        require(cleanPhone.length >= 10) { "সঠিক মোবাইল নম্বর দিন / Valid mobile number required" }
+        require(cleanPin.length >= 4) { "পিন কমপক্ষে ৪ অক্ষরের হতে হবে / PIN must be at least 4 characters" }
+
+        // Check both local cache AND Firebase RTDB so reinstalling doesn't create duplicate accounts
+        val localExisting = userDao.findByPhone(cleanPhone)
+            ?: userDao.getAll().firstOrNull { normalizePhoneOrId(it.phone) == cleanPhone }
+        val remoteExisting = if (localExisting == null) {
+            rtdb.fetchUserByIdentifier(phone.trim(), cleanPhone)
+        } else null
+        if (localExisting != null || remoteExisting != null) {
+            error("এই মোবাইল নম্বরটি আগেই নিবন্ধিত আছে। অনুগ্রহ করে লগইন করুন। / Mobile number already registered. Please sign in.")
         }
+
         val id = "cust_${newId()}"
         val user = AppUserEntity(
             id = id,
-            name = name.trim(),
+            name = cleanName,
             phone = cleanPhone,
-            passwordHash = PasswordHasher.hash(password),
+            passwordHash = PasswordHasher.hash(cleanPin),
             role = UserRoles.CUSTOMER,
             permissionsCsv = "CUSTOMER",
-            address = address.trim(),
+            address = cleanAddress,
         )
         val customerEntity = CustomerEntity(
             id = id,
@@ -135,7 +198,7 @@ class GasRepository(
             phone = user.phone,
             address = user.address,
         )
-        val addrEntity = if (address.isNotBlank()) {
+        val addrEntity = if (cleanAddress.isNotBlank()) {
             CustomerAddressEntity(
                 id = "addr_${newId()}",
                 customerId = id,
@@ -147,6 +210,14 @@ class GasRepository(
                 isDefault = true,
             )
         } else null
+
+        // Push user to Firebase first and catch explicit errors (e.g. permission denied).
+        // Offline timeouts still succeed locally and sync via Firebase persistence when online.
+        val pushRes = rtdb.pushUserAwait(user)
+        pushRes.getOrElse { e ->
+            error("অ্যাকাউন্ট সার্ভারে সংরক্ষণ হয়নি: ${e.message ?: "Firebase error"}")
+        }
+
         val pushes = mutableListOf<() -> Unit>()
         db.withTransaction {
             userDao.upsert(user)
@@ -155,10 +226,10 @@ class GasRepository(
             recordAudit(user, "REGISTER_CUSTOMER", "USER", id, "Customer registered: ${user.name}", pushes)
             enqueueSync("CUSTOMER", id, "UPSERT", user.name)
         }
-        rtdb.pushUser(user)
         rtdb.pushCustomer(customerEntity)
         if (addrEntity != null) rtdb.pushAddress(addrEntity)
         pushes.forEach { it() }
+        saveSessionUser(user.id)
         user
     }
 
@@ -172,8 +243,9 @@ class GasRepository(
         permissionsCsv: String,
     ): Result<Unit> = runCatching {
         require(actor.role == UserRoles.OWNER) { "Only Owner can manage employees" }
-        val cleanPhone = phone.trim()
-        require(name.isNotBlank() && cleanPhone.isNotBlank() && password.length >= 4) { "Fill all required fields" }
+        val cleanPhone = normalizePhoneOrId(phone)
+        val cleanPin = normalizeDigits(password).trim()
+        require(name.isNotBlank() && cleanPhone.isNotBlank() && cleanPin.length >= 4) { "Fill all required fields" }
         if (userDao.findByPhone(cleanPhone) != null) {
             error("Login ID / Phone '$cleanPhone' is already in use")
         }
@@ -183,7 +255,7 @@ class GasRepository(
             name = name.trim(),
             phone = cleanPhone,
             email = email.trim(),
-            passwordHash = PasswordHasher.hash(password),
+            passwordHash = PasswordHasher.hash(cleanPin),
             role = role,
             permissionsCsv = permissionsCsv,
         )
@@ -210,20 +282,28 @@ class GasRepository(
 
     suspend fun changePassword(userId: String, oldPass: String, newPass: String): Result<Unit> = runCatching {
         val user = userDao.findById(userId) ?: error("User not found")
-        require(PasswordHasher.verify(oldPass, user.passwordHash)) { "Current password is incorrect" }
-        require(newPass.length >= 4) { "New password must be at least 4 characters" }
-        val updated = user.copy(passwordHash = PasswordHasher.hash(newPass))
+        val oldClean = normalizeDigits(oldPass).trim()
+        val newClean = normalizeDigits(newPass).trim()
+        require(PasswordHasher.verify(oldPass, user.passwordHash) || PasswordHasher.verify(oldClean, user.passwordHash)) {
+            "Current password is incorrect"
+        }
+        require(newClean.length >= 4) { "New password must be at least 4 characters" }
+        val updated = user.copy(passwordHash = PasswordHasher.hash(newClean))
         userDao.update(updated)
         rtdb.pushUser(updated)
     }
 
     suspend fun resetPasswordByPhone(phone: String, newPass: String): Result<Unit> = runCatching {
-        val user = userDao.findByPhone(phone.trim()) ?: error("Mobile number not found")
+        val cleanPhone = normalizePhoneOrId(phone)
+        val newClean = normalizeDigits(newPass).trim()
+        val user = userDao.findByPhone(cleanPhone)
+            ?: rtdb.fetchUserByIdentifier(phone.trim(), cleanPhone)
+            ?: error("মোবাইল নম্বর পাওয়া যায়নি / Mobile number not found")
         if (user.role != UserRoles.CUSTOMER) {
             error("Security restriction: Admin and staff passwords cannot be reset here. Contact the Owner.")
         }
-        require(newPass.length >= 4) { "New PIN must be at least 4 characters" }
-        val updated = user.copy(passwordHash = PasswordHasher.hash(newPass))
+        require(newClean.length >= 4) { "New PIN must be at least 4 characters" }
+        val updated = user.copy(passwordHash = PasswordHasher.hash(newClean))
         userDao.update(updated)
         rtdb.pushUser(updated)
     }
@@ -1506,9 +1586,15 @@ class GasRepository(
     // ---- Sync & Notifications ----
 
     suspend fun processPendingSyncQueue() {
-        // Refresh real-time Firebase connection without auto-uploading local defaults
+        // Refresh real-time Firebase connection & force pull without auto-uploading local defaults
         rtdb.refreshOnline()
+        rtdb.pullAllNow(force = true)
         systemDao.markAllSynced()
+    }
+
+    suspend fun refreshFromServer() {
+        rtdb.refreshOnline()
+        rtdb.pullAllNow(force = true)
     }
 
     suspend fun markNotificationRead(id: String) = systemDao.markNotificationRead(id)
