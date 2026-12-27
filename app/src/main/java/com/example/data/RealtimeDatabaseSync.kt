@@ -266,6 +266,8 @@ class RealtimeDatabaseSync(
                             name = c.str("name"),
                             phone = c.str("phone"),
                             address = c.str("address"),
+                            floor = c.str("floor"),
+                            flatSide = c.str("flatSide"),
                             openingDue = c.dbl("openingDue"),
                             currentDue = c.dbl("currentDue"),
                             depositBalance = c.dbl("depositBalance"),
@@ -294,6 +296,8 @@ class RealtimeDatabaseSync(
                             district = c.str("district"),
                             area = c.str("area"),
                             fullAddress = c.str("fullAddress"),
+                            floor = c.str("floor"),
+                            flatSide = c.str("flatSide"),
                             instructions = c.str("instructions"),
                             isDefault = c.bool("isDefault", false),
                         )
@@ -318,6 +322,8 @@ class RealtimeDatabaseSync(
                             customerId = c.str("customerId").ifBlank { null },
                             customerName = c.str("customerName"),
                             customerPhone = c.str("customerPhone"),
+                            customerFloor = c.str("customerFloor"),
+                            customerFlat = c.str("customerFlat"),
                             productId = c.str("productId"),
                             productName = c.str("productName"),
                             brandName = c.str("brandName"),
@@ -357,6 +363,8 @@ class RealtimeDatabaseSync(
                         district = c.str("district"),
                         area = c.str("area"),
                         deliveryAddress = c.str("deliveryAddress"),
+                        customerFloor = c.str("customerFloor"),
+                        customerFlat = c.str("customerFlat"),
                         deliveryInstructions = c.str("deliveryInstructions"),
                         expectedEmptyReturn = c.int("expectedEmptyReturn"),
                         actualEmptyReceived = c.int("actualEmptyReceived"),
@@ -603,6 +611,7 @@ class RealtimeDatabaseSync(
             "defaultDepositAmount" to s.defaultDepositAmount, "cancellationPolicy" to s.cancellationPolicy,
             "invoicePrefix" to s.invoicePrefix, "printerWidthMm" to s.printerWidthMm,
             "printerName" to s.printerName, "printerAddress" to s.printerAddress,
+            "autoPrintInvoice" to s.autoPrintInvoice,
             "offerBannerText" to s.offerBannerText, "updatedAt" to s.updatedAt,
         )
     )
@@ -708,6 +717,7 @@ class RealtimeDatabaseSync(
         "customers", c.id,
         mapOf(
             "id" to c.id, "name" to c.name, "phone" to c.phone, "address" to c.address,
+            "floor" to c.floor, "flatSide" to c.flatSide,
             "openingDue" to c.openingDue, "currentDue" to c.currentDue, "depositBalance" to c.depositBalance,
             "cylindersHeld" to c.cylindersHeld, "notes" to c.notes, "createdAt" to c.createdAt,
         )
@@ -718,7 +728,8 @@ class RealtimeDatabaseSync(
         mapOf(
             "id" to a.id, "customerId" to a.customerId, "recipientName" to a.recipientName,
             "phone" to a.phone, "district" to a.district, "area" to a.area,
-            "fullAddress" to a.fullAddress, "instructions" to a.instructions, "isDefault" to a.isDefault,
+            "fullAddress" to a.fullAddress, "floor" to a.floor, "flatSide" to a.flatSide,
+            "instructions" to a.instructions, "isDefault" to a.isDefault,
         )
     )
 
@@ -729,7 +740,8 @@ class RealtimeDatabaseSync(
         mapOf(
             "id" to s.id, "invoiceNumber" to s.invoiceNumber, "saleType" to s.saleType,
             "paymentMode" to s.paymentMode, "customerId" to s.customerId, "customerName" to s.customerName,
-            "customerPhone" to s.customerPhone, "productId" to s.productId, "productName" to s.productName,
+            "customerPhone" to s.customerPhone, "customerFloor" to s.customerFloor, "customerFlat" to s.customerFlat,
+            "productId" to s.productId, "productName" to s.productName,
             "brandName" to s.brandName, "weightKg" to s.weightKg, "qty" to s.qty,
             "unitPrice" to s.unitPrice, "unitCost" to s.unitCost, "emptyReceived" to s.emptyReceived,
             "depositAmount" to s.depositAmount, "discount" to s.discount, "deliveryCharge" to s.deliveryCharge,
@@ -744,6 +756,7 @@ class RealtimeDatabaseSync(
             "id" to o.id, "orderNumber" to o.orderNumber, "clientRequestId" to o.clientRequestId,
             "customerId" to o.customerId, "customerName" to o.customerName, "phone" to o.phone,
             "district" to o.district, "area" to o.area, "deliveryAddress" to o.deliveryAddress,
+            "customerFloor" to o.customerFloor, "customerFlat" to o.customerFlat,
             "deliveryInstructions" to o.deliveryInstructions, "expectedEmptyReturn" to o.expectedEmptyReturn,
             "actualEmptyReceived" to o.actualEmptyReceived, "missingEmptyQuantity" to o.missingEmptyQuantity,
             "emptyReturnBreakdown" to o.emptyReturnBreakdown, "isNewCylinderOrder" to o.isNewCylinderOrder,
@@ -1127,6 +1140,7 @@ class RealtimeDatabaseSync(
             printerWidthMm = optInt("printerWidthMm", 58),
             printerName = optString("printerName", ""),
             printerAddress = optString("printerAddress", ""),
+            autoPrintInvoice = optBool("autoPrintInvoice", false),
             offerBannerText = optString("offerBannerText", ""),
             darkTheme = local?.darkTheme ?: optBoolean("darkTheme", false),
             languageCode = local?.languageCode ?: optString("languageCode", "bn"),
@@ -1224,6 +1238,7 @@ class RealtimeDatabaseSync(
             printerWidthMm = int("printerWidthMm", 58),
             printerName = str("printerName", ""),
             printerAddress = str("printerAddress", ""),
+            autoPrintInvoice = bool("autoPrintInvoice", false),
             offerBannerText = str("offerBannerText", ""),
             darkTheme = local?.darkTheme ?: bool("darkTheme", false),
             languageCode = local?.languageCode ?: str("languageCode", "bn"),

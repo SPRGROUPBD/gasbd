@@ -69,6 +69,7 @@ import com.example.data.ShopSettingsEntity
 import com.example.ui.components.AppPermissionsCard
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.StatusPill
+import com.example.ui.components.formatFlatFloorSummary
 import com.example.ui.components.orderStatusColor
 import com.example.ui.components.paymentStatusColor
 import com.example.ui.theme.BrandTeal
@@ -80,6 +81,7 @@ fun CustomerOrdersScreen(
     orders: List<OnlineOrderEntity>,
     orderItems: List<OrderItemEntity>,
     settings: ShopSettingsEntity,
+    customerDue: Double = 0.0,
     onRequestCancel: (orderId: String, reason: String) -> Unit,
     onViewInvoice: (InvoiceData) -> Unit,
 ) {
@@ -123,6 +125,10 @@ fun CustomerOrdersScreen(
                         color = BrandTeal,
                         fontWeight = FontWeight.SemiBold,
                     )
+                    val flatFloor = formatFlatFloorSummary(order.customerFlat, order.customerFloor)
+                    if (flatFloor.isNotBlank()) {
+                        Text(flatFloor, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                    }
                     OrderTrackingTimeline(order.orderStatus)
                     HorizontalDivider()
                     items.forEach {
@@ -151,7 +157,12 @@ fun CustomerOrdersScreen(
                         }
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { onViewInvoice(InvoiceHelper.fromOrder(order, items)) }, modifier = Modifier.weight(1f)) {
+                        OutlinedButton(onClick = {
+                            val orderDue = (order.codAmount - order.codCollected).coerceAtLeast(0.0)
+                            val prevDue = if (order.orderStatus == OrderStatuses.DELIVERED) (customerDue - orderDue).coerceAtLeast(0.0)
+                            else customerDue.coerceAtLeast(0.0)
+                            onViewInvoice(InvoiceHelper.fromOrder(order, items, previousDue = prevDue))
+                        }, modifier = Modifier.weight(1f)) {
                             Text(tr(lang, "ইনভয়েস", "Invoice"))
                         }
                         OutlinedButton(onClick = {

@@ -57,12 +57,14 @@ import com.example.core.orderStatusLabel
 import com.example.core.paymentStatusLabel
 import com.example.core.tr
 import com.example.data.AppUserEntity
+import com.example.data.CustomerEntity
 import com.example.data.DeliveryOptions
 import com.example.data.OnlineOrderEntity
 import com.example.data.OrderItemEntity
 import com.example.data.OrderStatuses
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.StatusPill
+import com.example.ui.components.formatFlatFloorSummary
 import com.example.ui.components.orderStatusColor
 import com.example.ui.components.paymentStatusColor
 import com.example.ui.theme.BrandTeal
@@ -76,6 +78,7 @@ fun AdminOrdersScreen(
     orders: List<OnlineOrderEntity>,
     allOrderItems: List<OrderItemEntity>,
     deliveryStaff: List<AppUserEntity>,
+    customers: List<CustomerEntity> = emptyList(),
     onConfirm: (String) -> Unit,
     onCancel: (String, String) -> Unit,
     onAssignDelivery: (String, AppUserEntity) -> Unit,
@@ -158,6 +161,10 @@ fun AdminOrdersScreen(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text("${order.deliveryAddress}, ${order.area}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            val flatFloor = formatFlatFloorSummary(order.customerFlat, order.customerFloor)
+                            if (flatFloor.isNotBlank()) {
+                                Text(flatFloor, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                            }
                             HorizontalDivider()
                             itemsForOrder.forEach { it ->
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -243,7 +250,15 @@ fun AdminOrdersScreen(
                                         Text(tr(lang, "COD যাচাই", "Verify COD"))
                                     }
                                 }
-                                OutlinedButton(onClick = { onViewInvoice(InvoiceHelper.fromOrder(order, itemsForOrder)) }) {
+                                OutlinedButton(onClick = {
+                                    val cust = customers.firstOrNull { it.id == order.customerId }
+                                    val orderDue = (order.codAmount - order.codCollected).coerceAtLeast(0.0)
+                                    val prevDue = if (cust != null) {
+                                        if (order.orderStatus == OrderStatuses.DELIVERED) (cust.currentDue - orderDue).coerceAtLeast(0.0)
+                                        else cust.currentDue.coerceAtLeast(0.0)
+                                    } else 0.0
+                                    onViewInvoice(InvoiceHelper.fromOrder(order, itemsForOrder, previousDue = prevDue))
+                                }) {
                                     Icon(Icons.Outlined.ReceiptLong, null)
                                     Spacer(Modifier.width(4.dp))
                                     Text(tr(lang, "ইনভয়েস", "Invoice"))

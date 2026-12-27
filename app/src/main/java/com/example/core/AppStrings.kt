@@ -75,6 +75,9 @@ fun formatDate(millis: Long): String =
 fun formatDateTime(millis: Long): String =
     SimpleDateFormat("dd MMM, hh:mm a", Locale.US).format(Date(millis))
 
+fun formatInvoiceDateTime(millis: Long): String =
+    SimpleDateFormat("dd-MM-yyyy | hh:mm a", Locale.US).format(Date(millis))
+
 fun formatShortTime(millis: Long): String =
     SimpleDateFormat("hh:mm a", Locale.US).format(Date(millis))
 

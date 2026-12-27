@@ -68,8 +68,10 @@ import com.example.data.DeliveryOptions
 import com.example.data.ShopSettingsEntity
 import com.example.data.formatBrandEmptyBreakdownFromCart
 import com.example.ui.components.EmptyStateView
+import com.example.ui.components.FloorFlatFields
 import com.example.ui.components.ProductThumbnail
 import com.example.ui.components.StatusPill
+import com.example.ui.components.formatFlatFloorSummary
 import com.example.ui.theme.BrandEmerald
 import com.example.ui.theme.BrandTeal
 import com.example.ui.theme.StatusError
@@ -86,7 +88,7 @@ fun CustomerCartCheckoutScreen(
     onSaveAddress: (CustomerAddressEntity) -> Unit,
     onDeleteAddress: (String) -> Unit,
     onRequireLogin: () -> Unit,
-    onPlaceOrder: (name: String, phone: String, district: String, area: String, fullAddr: String, instructions: String, deliveryOption: String, distanceKm: Double) -> Unit,
+    onPlaceOrder: (name: String, phone: String, district: String, area: String, fullAddr: String, instructions: String, deliveryOption: String, distanceKm: Double, floor: String, flatSide: String) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -108,6 +110,8 @@ fun CustomerCartCheckoutScreen(
     var district by remember { mutableStateOf("Dhaka") }
     var area by remember(areas) { mutableStateOf(areas.firstOrNull() ?: "Mirpur") }
     var fullAddress by remember(user?.id) { mutableStateOf(user?.address ?: "") }
+    var floor by remember { mutableStateOf("") }
+    var flatSide by remember { mutableStateOf("") }
     var instructions by remember { mutableStateOf("") }
     var showConfirm by remember { mutableStateOf(false) }
 
@@ -449,6 +453,8 @@ fun CustomerCartCheckoutScreen(
                             district = addr.district
                             area = addr.area
                             fullAddress = addr.fullAddress
+                            floor = addr.floor
+                            flatSide = addr.flatSide
                             instructions = addr.instructions
                         },
                         modifier = Modifier.padding(top = 6.dp),
@@ -456,7 +462,11 @@ fun CustomerCartCheckoutScreen(
                         Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text("${addr.recipientName} (${addr.area})", fontWeight = FontWeight.SemiBold)
-                                Text(addr.fullAddress, style = MaterialTheme.typography.bodySmall)
+                                val flatFloor = formatFlatFloorSummary(addr.flatSide, addr.floor)
+                                Text(
+                                    if (flatFloor.isNotBlank()) "${addr.fullAddress} ($flatFloor)" else addr.fullAddress,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
                             }
                             IconButton(onClick = { onDeleteAddress(addr.id) }) {
                                 Icon(Icons.Outlined.Delete, contentDescription = "Delete", tint = StatusError)
@@ -498,11 +508,29 @@ fun CustomerCartCheckoutScreen(
                                 OutlinedTextField(district, { district = it }, label = { Text(tr(lang, "জেলা", "District")) }, singleLine = true, modifier = Modifier.weight(1f))
                                 OutlinedTextField(area, { area = it }, label = { Text(tr(lang, "এলাকা", "Area")) }, singleLine = true, modifier = Modifier.weight(1f))
                             }
-                            OutlinedTextField(fullAddress, { fullAddress = it }, label = { Text(tr(lang, "পূর্ণ ঠিকানা (বাড়ি/রোড/ফ্ল্যাট)", "Full Address")) }, modifier = Modifier.fillMaxWidth())
+                            OutlinedTextField(fullAddress, { fullAddress = it }, label = { Text(tr(lang, "পূর্ণ ঠিকানা (বাড়ি/রোড)", "Full Address (House/Road)")) }, modifier = Modifier.fillMaxWidth())
+                            FloorFlatFields(
+                                flatSide = flatSide,
+                                floor = floor,
+                                onFlatSideChange = { flatSide = it },
+                                onFloorChange = { floor = it },
+                            )
                             OutlinedTextField(instructions, { instructions = it }, label = { Text(tr(lang, "নির্দেশনা (ঐচ্ছিক)", "Delivery Instructions")) }, modifier = Modifier.fillMaxWidth())
                             TextButton(onClick = {
                                 onSaveAddress(
-                                    CustomerAddressEntity("", user.id, recipient, phone, district, area, fullAddress, instructions, false)
+                                    CustomerAddressEntity(
+                                        id = "",
+                                        customerId = user.id,
+                                        recipientName = recipient,
+                                        phone = phone,
+                                        district = district,
+                                        area = area,
+                                        fullAddress = fullAddress,
+                                        floor = floor.trim(),
+                                        flatSide = flatSide.trim(),
+                                        instructions = instructions,
+                                        isDefault = false,
+                                    )
                                 )
                             }) {
                                 Text(tr(lang, "+ এই ঠিকানা সংরক্ষণ করুন", "+ Save this address"))
@@ -609,6 +637,13 @@ fun CustomerCartCheckoutScreen(
                         else "${tr(lang, "ঠিকানা", "Address")}: $fullAddress, $area, $district",
                         style = MaterialTheme.typography.bodySmall,
                     )
+                    if (!isStorePickup && (flatSide.isNotBlank() || floor.isNotBlank())) {
+                        Text(
+                            formatFlatFloorSummary(flatSide, floor),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                     HorizontalDivider()
                     cart.forEach {
                         Text("• ${it.product.brandName} ${it.product.weightKg}KG x${it.qty}${if (it.isNewCylinder) " (New)" else ""}: ${formatBdt(it.lineTotal)}", style = MaterialTheme.typography.bodySmall)
@@ -635,6 +670,8 @@ fun CustomerCartCheckoutScreen(
                             instructions,
                             deliveryOption,
                             detectedDistanceKm,
+                            if (isStorePickup) "" else floor.trim(),
+                            if (isStorePickup) "" else flatSide.trim(),
                         )
                     },
                     modifier = Modifier.testTag("final_place_order_btn"),

@@ -65,8 +65,10 @@ import com.example.data.SaleEntity
 import com.example.data.ShopSettingsEntity
 import com.example.data.SupplierEntity
 import com.example.ui.components.EmptyStateView
+import com.example.ui.components.FloorFlatFields
 import com.example.ui.components.StatusPill
 import com.example.ui.components.SubScreenHeader
+import com.example.ui.components.formatFlatFloorSummary
 import com.example.ui.theme.BrandTeal
 import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusSuccess
@@ -82,7 +84,8 @@ fun AdminSalesScreen(
     onCreateSale: (
         saleType: String, paymentMode: String, customerId: String?, customerName: String,
         customerPhone: String, productId: String, qty: Int, unitPrice: Double, emptyReceived: Int,
-        depositAmount: Double, discount: Double, deliveryCharge: Double, paidAmount: Double
+        depositAmount: Double, discount: Double, deliveryCharge: Double, paidAmount: Double,
+        customerFloor: String, customerFlat: String
     ) -> Unit,
     onViewInvoice: (InvoiceData) -> Unit,
     onOpenProducts: () -> Unit = {},
@@ -129,7 +132,11 @@ fun AdminSalesScreen(
                                         StatusPill("${tr(lang, "পরিশোধ", "Paid")}: ${formatBdt(s.paidAmount)}", StatusSuccess)
                                         if (s.dueAmount > 0) StatusPill("${tr(lang, "বাকি", "Due")}: ${formatBdt(s.dueAmount)}", StatusError)
                                     }
-                                    TextButton(onClick = { onViewInvoice(InvoiceHelper.fromSale(s)) }) {
+                                    TextButton(onClick = {
+                                        val cust = s.customerId?.let { cid -> customers.firstOrNull { it.id == cid } }
+                                        val prevDue = if (cust != null) (cust.currentDue - s.dueAmount).coerceAtLeast(0.0) else 0.0
+                                        onViewInvoice(InvoiceHelper.fromSale(s, previousDue = prevDue, customerAddress = cust?.address.orEmpty()))
+                                    }) {
                                         Icon(Icons.Outlined.ReceiptLong, null)
                                         Spacer(Modifier.width(4.dp))
                                         Text(tr(lang, "ইনভয়েস", "Invoice"))
@@ -162,6 +169,8 @@ fun AdminSalesScreen(
         var selectedCustomer by remember { mutableStateOf<CustomerEntity?>(null) }
         var custName by remember { mutableStateOf("Walk-in Customer") }
         var custPhone by remember { mutableStateOf("") }
+        var custFloor by remember { mutableStateOf("") }
+        var custFlat by remember { mutableStateOf("") }
         var qty by remember { mutableStateOf("1") }
         var unitPrice by remember { mutableStateOf(selectedProduct.sellingPrice.toString().removeSuffix(".0")) }
         var emptyRcv by remember { mutableStateOf("1") }
@@ -215,7 +224,13 @@ fun AdminSalesScreen(
                             customers.take(6).forEach { c ->
                                 FilterChip(
                                     selected = selectedCustomer?.id == c.id,
-                                    onClick = { selectedCustomer = c; custName = c.name; custPhone = c.phone },
+                                    onClick = {
+                                        selectedCustomer = c
+                                        custName = c.name
+                                        custPhone = c.phone
+                                        custFloor = c.floor
+                                        custFlat = c.flatSide
+                                    },
                                     label = { Text(c.name) },
                                 )
                             }
@@ -223,6 +238,12 @@ fun AdminSalesScreen(
                     }
                     OutlinedTextField(custName, { custName = it }, label = { Text(tr(lang, "গ্রাহকের নাম", "Customer Name")) }, singleLine = true)
                     OutlinedTextField(custPhone, { custPhone = it }, label = { Text(tr(lang, "মোবাইল", "Phone")) }, singleLine = true)
+                    FloorFlatFields(
+                        flatSide = custFlat,
+                        floor = custFloor,
+                        onFlatSideChange = { custFlat = it },
+                        onFloorChange = { custFloor = it },
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(qty, { qty = it; errorMsg = null; if (saleType != "NEW_CYLINDER") emptyRcv = it }, label = { Text(tr(lang, "পরিমাণ", "Qty")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f), singleLine = true)
                         OutlinedTextField(unitPrice, { unitPrice = it; errorMsg = null }, label = { Text(if (saleType == "NEW_CYLINDER") tr(lang, "নতুন দর ৳", "New Rate ৳") else tr(lang, "এক্সচেঞ্জ দর ৳", "Exch Rate ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.weight(1f), singleLine = true)
@@ -263,7 +284,8 @@ fun AdminSalesScreen(
                     val paidAmt = paid.toSafeDouble() ?: if (paymentMode == "CREDIT") 0.0 else computedTotal
                     onCreateSale(
                         saleType, paymentMode, selectedCustomer?.id, custName, custPhone,
-                        selectedProduct.id, q, up, if (saleType == "NEW_CYLINDER") 0 else (emptyRcv.toSafeInt() ?: 0), 0.0, disc, del, paidAmt
+                        selectedProduct.id, q, up, if (saleType == "NEW_CYLINDER") 0 else (emptyRcv.toSafeInt() ?: 0), 0.0, disc, del, paidAmt,
+                        custFloor.trim(), custFlat.trim()
                     )
                     showCreate = false
                 }) { Text(tr(lang, "বিক্রি সংরক্ষণ", "Complete Sale")) }
@@ -435,7 +457,12 @@ fun AdminCustomersScreen(
                             Spacer(Modifier.width(8.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(c.name, fontWeight = FontWeight.Bold)
-                                Text("${c.phone} • ${c.address}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                val flatFloor = formatFlatFloorSummary(c.flatSide, c.floor)
+                                Text(
+                                    listOf(c.phone, c.address, flatFloor).filter { it.isNotBlank() }.joinToString(" • "),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                             IconButton(onClick = { editing = c }) {
                                 Icon(Icons.Outlined.Edit, contentDescription = "Edit Customer")
@@ -462,16 +489,24 @@ fun AdminCustomersScreen(
         var name by remember(current) { mutableStateOf(current.name) }
         var phone by remember(current) { mutableStateOf(current.phone) }
         var addr by remember(current) { mutableStateOf(current.address) }
+        var floor by remember(current) { mutableStateOf(current.floor) }
+        var flatSide by remember(current) { mutableStateOf(current.flatSide) }
         var due by remember(current) { mutableStateOf(if (current.openingDue > 0) current.openingDue.toString().removeSuffix(".0") else "0") }
         var errorMsg by remember(current) { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { editing = null },
             title = { Text(if (current.id.isBlank()) tr(lang, "নতুন গ্রাহক", "Add Customer") else tr(lang, "গ্রাহক সম্পাদনা", "Edit Customer")) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(name, { name = it; errorMsg = null }, label = { Text(tr(lang, "নাম *", "Name *")) }, singleLine = true)
                     OutlinedTextField(phone, { phone = it; errorMsg = null }, label = { Text(tr(lang, "মোবাইল *", "Phone *")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone), singleLine = true)
                     OutlinedTextField(addr, { addr = it }, label = { Text(tr(lang, "ঠিকানা", "Address")) })
+                    FloorFlatFields(
+                        flatSide = flatSide,
+                        floor = floor,
+                        onFlatSideChange = { flatSide = it },
+                        onFloorChange = { floor = it },
+                    )
                     if (current.id.isBlank()) {
                         OutlinedTextField(due, { due = it }, label = { Text(tr(lang, "প্রারম্ভিক বাকি ৳", "Opening Due ৳")) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
                     }
@@ -489,6 +524,8 @@ fun AdminCustomersScreen(
                             name = name.trim(),
                             phone = phone.trim(),
                             address = addr.trim(),
+                            floor = floor.trim(),
+                            flatSide = flatSide.trim(),
                             openingDue = if (current.id.isBlank()) (due.toSafeDouble() ?: 0.0) else current.openingDue,
                         )
                     )

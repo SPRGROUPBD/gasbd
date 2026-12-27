@@ -65,6 +65,7 @@ import com.example.data.UserRoles
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.StatusPill
 import com.example.ui.components.SubScreenHeader
+import com.example.ui.components.formatFlatFloorSummary
 import com.example.ui.components.orderStatusColor
 import com.example.ui.theme.BrandTeal
 import com.example.ui.theme.StatusError
@@ -141,6 +142,10 @@ fun DeliveryConsoleScreen(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text("${order.deliveryAddress}, ${order.area}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            val flatFloor = formatFlatFloorSummary(order.customerFlat, order.customerFloor)
+                            if (flatFloor.isNotBlank()) {
+                                Text(flatFloor, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                            }
                             if (order.deliveryInstructions.isNotBlank()) {
                                 Text("Note: ${order.deliveryInstructions}", style = MaterialTheme.typography.labelSmall, color = BrandTeal)
                             }

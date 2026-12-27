@@ -51,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,8 +60,10 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.core.AppLanguage
 import com.example.core.AppPermissionHelper
 import com.example.core.InvoiceData
+import com.example.core.InvoiceHelper
 import com.example.core.LocalAppLanguage
 import com.example.core.tr
+import kotlinx.coroutines.launch
 import com.example.data.OrderStatuses
 import com.example.data.UserRoles
 import com.example.ui.MainViewModel
@@ -148,6 +151,7 @@ private fun GasManagerRoot(vm: MainViewModel) {
     var previewInvoice by remember { mutableStateOf<InvoiceData?>(null) }
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* handled smoothly by AppPermissionsCard status */ }
@@ -270,8 +274,8 @@ private fun GasManagerRoot(vm: MainViewModel) {
                                 onSaveAddress = vm::saveAddress,
                                 onDeleteAddress = vm::deleteAddress,
                                 onRequireLogin = { vm.openAuthModal(returnToCart = true) },
-                                onPlaceOrder = { rName, phone, dist, area, addr, instr, delOpt, distKm ->
-                                    vm.placeOrder(rName, phone, dist, area, addr, instr, delOpt, distKm) {
+                                onPlaceOrder = { rName, phone, dist, area, addr, instr, delOpt, distKm, flr, flat ->
+                                    vm.placeOrder(rName, phone, dist, area, addr, instr, delOpt, distKm, flr, flat) {
                                         custTab = 2
                                     }
                                 },
@@ -288,10 +292,14 @@ private fun GasManagerRoot(vm: MainViewModel) {
                                     onLogout = vm::logout,
                                 )
                             } else {
+                                val myDue = remember(customers, userId) {
+                                    customers.firstOrNull { it.id == userId }?.currentDue ?: 0.0
+                                }
                                 CustomerOrdersScreen(
                                     orders = myOrders,
                                     orderItems = orderItems,
                                     settings = settings,
+                                    customerDue = myDue,
                                     onRequestCancel = { oid, reason ->
                                         vm.runAction("বাতিলের অনুরোধ পাঠানো হয়েছে") {
                                             vm.repo.requestCancellation(it, oid, reason)
@@ -424,7 +432,22 @@ private fun GasManagerRoot(vm: MainViewModel) {
                                         orders = orders,
                                         allOrderItems = orderItems,
                                         deliveryStaff = deliveryStaff,
-                                        onConfirm = { oid -> vm.runAction("অর্ডার নিশ্চিত ও স্টক সংরক্ষিত") { vm.repo.confirmOrder(it, oid) } },
+                                        customers = customers,
+                                        onConfirm = { oid ->
+                                            vm.runAction("অর্ডার নিশ্চিত ও স্টক সংরক্ষিত") { actor ->
+                                                val res = vm.repo.confirmOrder(actor, oid)
+                                                if (res.isSuccess && settings.autoPrintInvoice) {
+                                                    val confirmedOrder = orders.firstOrNull { it.id == oid }
+                                                    if (confirmedOrder != null) {
+                                                        val itemsForOrder = orderItems.filter { it.orderId == oid }
+                                                        val prevDue = customers.firstOrNull { it.id == confirmedOrder.customerId }?.currentDue ?: 0.0
+                                                        val inv = InvoiceHelper.fromOrder(confirmedOrder, itemsForOrder, previousDue = prevDue)
+                                                        InvoiceHelper.printHtml58mm(context, settings, inv) { vm.showMessage(it) }
+                                                    }
+                                                }
+                                                res
+                                            }
+                                        },
                                         onCancel = { oid, rsn -> vm.runAction("অর্ডার বাতিল ও স্টক রিলিজ") { vm.repo.cancelOrder(it, oid, rsn) } },
                                         onAssignDelivery = { oid, st -> vm.runAction("ডেলিভারি অ্যাসাইন সম্পন্ন") { vm.repo.assignDelivery(it, oid, st) } },
                                         onUpdateStatus = { oid, st -> vm.runAction("স্ট্যাটাস আপডেট হয়েছে") { vm.repo.updateOrderStatus(it, oid, st) } },
@@ -437,9 +460,19 @@ private fun GasManagerRoot(vm: MainViewModel) {
                                         products = products,
                                         customers = customers,
                                         settings = settings,
-                                        onCreateSale = { st, pm, cid, cn, cp, pid, q, up, er, dep, disc, del, paid ->
-                                            vm.runAction("বিক্রয় সম্পন্ন হয়েছে") { actor ->
-                                                vm.repo.recordSale(actor, st, pm, cid, cn, cp, pid, q, up, er, dep, disc, del, paid).map { Unit }
+                                        onCreateSale = { st, pm, cid, cn, cp, pid, q, up, er, dep, disc, del, paid, cFloor, cFlat ->
+                                            scope.launch {
+                                                vm.repo.recordSale(user, st, pm, cid, cn, cp, pid, q, up, er, dep, disc, del, paid, cFloor, cFlat)
+                                                    .onSuccess { sale ->
+                                                        vm.showMessage("বিক্রয় সম্পন্ন হয়েছে")
+                                                        if (settings.autoPrintInvoice) {
+                                                            val cust = cid?.let { id -> customers.firstOrNull { it.id == id } }
+                                                            val prevDue = cust?.currentDue ?: 0.0
+                                                            val inv = InvoiceHelper.fromSale(sale, previousDue = prevDue, customerAddress = cust?.address.orEmpty())
+                                                            InvoiceHelper.printHtml58mm(context, settings, inv) { vm.showMessage(it) }
+                                                        }
+                                                    }
+                                                    .onFailure { vm.showMessage(it.message ?: "Operation failed") }
                                             }
                                         },
                                         onViewInvoice = { previewInvoice = it },

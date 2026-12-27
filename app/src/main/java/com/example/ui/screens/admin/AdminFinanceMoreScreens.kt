@@ -758,6 +758,7 @@ fun AdminSettingsScreen(
     var printerWidth by remember(settings) { mutableStateOf(settings.printerWidthMm) }
     var printerName by remember(settings) { mutableStateOf(settings.printerName) }
     var printerAddr by remember(settings) { mutableStateOf(settings.printerAddress) }
+    var autoPrint by remember(settings) { mutableStateOf(settings.autoPrintInvoice) }
     var printers by remember { mutableStateOf<List<PairedPrinter>>(emptyList()) }
 
     fun captureStoreGps() {
@@ -869,6 +870,25 @@ fun AdminSettingsScreen(
                 FilterChip(selected = printerWidth == 58, onClick = { printerWidth = 58 }, label = { Text("58mm") })
                 FilterChip(selected = printerWidth == 80, onClick = { printerWidth = 80 }, label = { Text("80mm") })
             }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        tr(lang, "অর্ডার নিশ্চিত হলে অটো প্রিন্ট (58mm)", "Auto-print 58mm invoice"),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        tr(lang, "অর্ডার কনফার্ম বা বিক্রয় শেষে স্বয়ংক্রিয়ভাবে প্রিন্ট ডায়ালগ খুলবে", "Automatically open 58mm print after confirming an order or sale"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = autoPrint, onCheckedChange = { autoPrint = it })
+            }
             OutlinedButton(onClick = {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     btLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
@@ -907,6 +927,7 @@ fun AdminSettingsScreen(
                             printerWidthMm = printerWidth,
                             printerName = printerName,
                             printerAddress = printerAddr,
+                            autoPrintInvoice = autoPrint,
                         )
                     )
                 },

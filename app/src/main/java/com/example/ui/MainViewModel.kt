@@ -329,6 +329,8 @@ class MainViewModel(val repo: GasRepository) : ViewModel() {
         instructions: String,
         deliveryOption: String = DeliveryOptions.HOME_2KM,
         distanceKm: Double = -1.0,
+        customerFloor: String = "",
+        customerFlat: String = "",
         onSuccess: (OnlineOrderEntity) -> Unit,
     ) {
         val user = _currentUser.value
@@ -352,6 +354,8 @@ class MainViewModel(val repo: GasRepository) : ViewModel() {
                 clientRequestId = reqId,
                 deliveryOption = deliveryOption,
                 distanceKm = distanceKm,
+                customerFloor = customerFloor,
+                customerFlat = customerFlat,
             ).onSuccess { order ->
                 _cart.value = emptyList()
                 _pendingCheckoutRequestId.value = UUID.randomUUID().toString()

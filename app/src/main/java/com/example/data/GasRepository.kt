@@ -686,6 +686,8 @@ class GasRepository(
         discount: Double,
         deliveryCharge: Double,
         paidAmount: Double,
+        customerFloor: String = "",
+        customerFlat: String = "",
     ): Result<SaleEntity> = runCatching {
         require(qty > 0) { "Quantity must be greater than zero" }
         require(unitPrice > 0) { "Unit price must be greater than zero" }
@@ -714,6 +716,8 @@ class GasRepository(
                 customerId = customerId,
                 customerName = customerName.ifBlank { "Walk-in Customer" },
                 customerPhone = customerPhone,
+                customerFloor = customerFloor.trim(),
+                customerFlat = customerFlat.trim(),
                 productId = product.id,
                 productName = product.name,
                 brandName = product.brandName,
@@ -877,6 +881,8 @@ class GasRepository(
         clientRequestId: String,
         deliveryOption: String = DeliveryOptions.HOME_2KM,
         distanceKm: Double = -1.0,
+        customerFloor: String = "",
+        customerFlat: String = "",
     ): Result<OnlineOrderEntity> = runCatching {
         val isStorePickup = deliveryOption == DeliveryOptions.STORE_PICKUP
         require(cart.isNotEmpty()) { "Cart is empty" }
@@ -932,6 +938,8 @@ class GasRepository(
                 district = district.trim(),
                 area = effectiveArea,
                 deliveryAddress = effectiveAddress,
+                customerFloor = customerFloor.trim(),
+                customerFlat = customerFlat.trim(),
                 deliveryInstructions = instructions.trim(),
                 expectedEmptyReturn = expectedEmptyReturn,
                 actualEmptyReceived = 0,
@@ -976,7 +984,14 @@ class GasRepository(
 
             // Ensure customer directory record exists
             if (customerDao.getById(customer.id) == null) {
-                val cust = CustomerEntity(id = customer.id, name = customer.name, phone = phone.trim(), address = fullAddress.trim())
+                val cust = CustomerEntity(
+                    id = customer.id,
+                    name = customer.name,
+                    phone = phone.trim(),
+                    address = fullAddress.trim(),
+                    floor = customerFloor.trim(),
+                    flatSide = customerFlat.trim(),
+                )
                 customerDao.upsert(cust)
                 pushes.add { rtdb.pushCustomer(cust) }
             }
